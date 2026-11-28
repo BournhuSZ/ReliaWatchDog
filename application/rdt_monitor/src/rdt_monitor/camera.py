@@ -4,6 +4,7 @@
 """Live preview and unqualified marker trials using the existing Keyence API."""
 
 import logging
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from importlib import import_module, util
@@ -11,8 +12,8 @@ from math import isfinite
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic
-from typing import Protocol
+from time import monotonic, perf_counter_ns
+from typing import Literal, Protocol
 
 import cv2
 
@@ -25,6 +26,21 @@ logger = logging.getLogger(__name__)
 
 class SynchronizationFault(RuntimeError):
     """Latched marker-processing failure, independent of camera capture health."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ObservationTiming:
+    frame_id: int
+    received_at: float
+    read_end_ns: int
+    read_ns: int
+    observe_ns: int
+
+    def __str__(self) -> str:
+        return (
+            f"frame_id={self.frame_id}, received_at={self.received_at!r}, read_end_ns={self.read_end_ns}, "
+            f"read_ns={self.read_ns}, observe_ns={self.observe_ns}"
+        )
 
 
 class InspectionStability:
@@ -75,11 +91,20 @@ class CameraDevice(Protocol):
         ...
 
 
-def create_camera(index: int) -> CameraDevice:
+def create_camera(
+    index: int,
+    *,
+    resolution: tuple[int, int] | None = None,
+    fps: int | None = None,
+    exposure: int | Literal["auto"] | None = None,
+) -> CameraDevice:
     """Load the shared Keyence API from the installed wheel or repository.
 
     Args:
         index (int): Generic OpenCV camera index, not a verified model identity.
+        resolution: Requested width and height in pixels.
+        fps: Requested capture frame rate.
+        exposure: Driver automatic mode or a manual interval of 2**exposure seconds.
 
     Returns:
         CameraDevice: Instance of the existing KeyenceNRCM01Camera implementation.
@@ -97,7 +122,7 @@ def create_camera(index: int) -> CameraDevice:
             raise OSError("Existing Keyence API is missing; reinstall the monitor package")
         module = util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    return module.KeyenceNRCM01Camera(index)
+    return module.KeyenceNRCM01Camera(index, resolution=resolution, fps=fps, exposure=exposure)
 
 
 @dataclass(frozen=True)
@@ -128,6 +153,7 @@ class CameraStatus:
         height (int): Last actual frame height.
         reported_fps (float): Driver-reported value; zero means unavailable.
         last_received_at (float | None): Last host-read completion time.
+        received_fps (float): Recent host-side frame receipt rate, when available.
     """
 
     state: str
@@ -138,6 +164,7 @@ class CameraStatus:
     height: int = 0
     reported_fps: float = 0
     last_received_at: float | None = None
+    received_fps: float = 0
 
 
 class MarkerTrial:
@@ -147,6 +174,7 @@ class MarkerTrial:
         recipe (ReplayRecipe): Explicit experimental regions and timing limits.
         event_capacity (int): Maximum pending cycle/position events.
         settling_region (Region | None): Optional inspection ROI that must settle before capture.
+        photo_capture: Optional consumer of the exact completed-cycle camera frame.
 
     Raises:
         ValueError: If event capacity is not a positive integer.
@@ -158,18 +186,21 @@ class MarkerTrial:
         event_capacity: int = 128,
         *,
         settling_region: Region | None = None,
+        photo_capture: Callable[[Image, SyncResult], None] | None = None,
     ) -> None:
         if isinstance(event_capacity, bool) or not isinstance(event_capacity, int) or event_capacity < 1:
             raise ValueError("Event capacity must be a positive integer")
         self._recipe = recipe
         self.events: Queue[SyncResult] = Queue(maxsize=event_capacity)
-        self._synchronizer = CycleSynchronizer(recipe.synchronization)
+        self._synchronizer = CycleSynchronizer(recipe.synchronization, checkpoints=recipe.motion_checkpoint_count)
         self._result: SyncResult | None = None
         self._shape: tuple[int, ...] | None = None
         self._lock = Lock()
         self._cycle_capture: Callable[[Image, SyncResult], None] | None = None
+        self._photo_capture = photo_capture
         self._stop_requested = Event()
         self._stopped = Event()
+        self._paused = False
         self._stability = InspectionStability(settling_region) if settling_region is not None else None
 
     @property
@@ -177,12 +208,60 @@ class MarkerTrial:
         """Return whether Stop has barred new observations and callbacks have finished."""
         return self._stopped.is_set()
 
+    @property
+    def paused(self) -> bool:
+        """Return whether frame admission for this trial is suspended."""
+        return self._paused
+
+    def set_paused(self, paused: bool) -> bool:
+        """Suspend frame admission or resume from a fresh marker baseline."""
+        with self._lock:
+            if (
+                self._stop_requested.is_set()
+                or (self._result is not None and self._result.state == SyncState.LOST)
+                or self._paused == paused
+            ):
+                return False
+            if not paused:
+                self._rebaseline(self._synchronizer.observed_cycles)
+            self._paused = paused
+            return True
+
+    def can_recover(self, frame: CameraFrame | None) -> bool:
+        """Require a recoverable fault and the original camera frame geometry."""
+        result = self._result
+        return (
+            not self._stop_requested.is_set()
+            and result is not None and result.state == SyncState.LOST and result.recoverable
+            and frame is not None and frame.image.shape == self._shape
+            and self.events.empty()
+        )
+
+    def recover(self, frame: CameraFrame, observed_cycles: int) -> bool:
+        """Discard the incomplete cycle while preserving cumulative numbering."""
+        with self._lock:
+            if not self.can_recover(frame):
+                return False
+            self._rebaseline(observed_cycles)
+            return True
+
+    def _rebaseline(self, observed_cycles: int) -> None:
+        self._synchronizer = CycleSynchronizer(
+            self.recipe.synchronization,
+            checkpoints=self.recipe.motion_checkpoint_count,
+            observed_cycles=observed_cycles,
+        )
+        self._result = None
+        if self._stability is not None:
+            self._stability.reset()
+
     def request_stop(self) -> None:
         """Stop admission without waiting on recognition or an in-flight callback."""
         self._stop_requested.set()
         if self._lock.acquire(blocking=False):
             try:
                 self._cycle_capture = None
+                self._photo_capture = None
                 self._stopped.set()
             finally:
                 self._lock.release()
@@ -208,11 +287,12 @@ class MarkerTrial:
         """Return the last immutable observation without waiting on capture callbacks."""
         return self._result
 
-    def observe(self, frame: CameraFrame) -> None:
+    def observe(self, frame: CameraFrame, *, timing_detail: Callable[[], str] | None = None) -> None:
         """Process one captured frame before any preview replacement.
 
         Args:
             frame (CameraFrame): Next worker-owned frame with host completion time.
+            timing_detail: Collect live timing before publishing a timestamp fault.
 
         Raises:
             SynchronizationFault: If recognition, coverage, geometry, or event capacity is lost.
@@ -221,14 +301,17 @@ class MarkerTrial:
             if self._stop_requested.is_set():
                 self._stopped.set()
                 return
+            if self._paused:
+                return
             try:
-                self._observe_locked(frame)
+                self._observe_locked(frame, timing_detail)
             finally:
                 if self._stop_requested.is_set():
                     self._cycle_capture = None
+                    self._photo_capture = None
                     self._stopped.set()
 
-    def _observe_locked(self, frame: CameraFrame) -> None:
+    def _observe_locked(self, frame: CameraFrame, timing_detail: Callable[[], str] | None) -> None:
         if self._result is not None and self._result.state == SyncState.LOST:
             raise SynchronizationFault(self._result.reason)
         if self._shape is None:
@@ -256,6 +339,8 @@ class MarkerTrial:
                 marker,
                 position == MarkerState.PRESENT,
                 position_marker=position,
+                checkpoints=self.recipe.classify_checkpoints(frame.image),
+                return_checks=self.recipe.classify_return_checks(frame.image),
             )
         except (ValueError, cv2.error) as error:
             observation = Observation(frame.frame_id, frame.received_at, MarkerState.AMBIGUOUS, False)
@@ -266,14 +351,22 @@ class MarkerTrial:
             result = replace(result, reason="Cycle complete / both marks returned; inspection queued")
         if settling and result.state != SyncState.LOST:
             result = replace(result, reason="Both marks visible / waiting for inspection ROI to settle")
+        elif settling:
+            result = replace(
+                result, fault_detail=" · ".join(filter(None, (result.fault_detail, "Inspection ROI settling")))
+            )
         if result.cycle_started or result.inspection_ready:
             try:
                 self.events.put_nowait(result)
             except Full:
                 result = self._synchronizer.invalidate(observation, "Marker event backlog overflow; coverage unknown")
+        if result.reason == "Observation has nonmonotonic source time" and timing_detail is not None:
+            result = replace(result, camera_timing=timing_detail())
         self._result = result
         if result.state == SyncState.LOST:
             raise SynchronizationFault(result.reason)
+        if result.cycle_started and self._photo_capture is not None:
+            self._photo_capture(frame.image, result)
         if result.inspection_ready and self._cycle_capture is not None:
             self._cycle_capture(frame.image, result)
 
@@ -335,6 +428,7 @@ class CameraPreview:
         capture: Callable[[Image, SyncResult], None] | None = None,
         *,
         settling_region: Region | None = None,
+        photo_capture: Callable[[Image, SyncResult], None] | None = None,
     ) -> None:
         """Start synchronization explicitly, replacing only an already-faulted session.
 
@@ -342,6 +436,7 @@ class CameraPreview:
             recipe (ReplayRecipe): Confirmed unqualified marker/timing settings.
             capture (Callable[[Image, SyncResult], None] | None): Consumer attached before the first observation.
             settling_region (Region | None): Optional inspection ROI that must settle before capture.
+            photo_capture: Optional consumer of the exact completed-cycle camera frame.
 
         Raises:
             RuntimeError: If capture is not healthy or synchronization is already active.
@@ -357,7 +452,7 @@ class CameraPreview:
                 raise RuntimeError(
                     "Synchronization is already active; stop or reconnect before starting another session"
                 )
-            self._trial = MarkerTrial(recipe, settling_region=settling_region)
+            self._trial = MarkerTrial(recipe, settling_region=settling_region, photo_capture=photo_capture)
             self._trial.set_cycle_capture(capture)
 
     def stop_trial(self) -> MarkerTrial | None:
@@ -414,24 +509,14 @@ class CameraPreview:
         self._thread.join(timeout)
 
     def _fault_locked(self, reason: str) -> None:
-        status = self._status
-        self._status = CameraStatus(
-            "Fault",
-            reason,
-            self.index,
-            status.backend,
-            status.width,
-            status.height,
-            status.reported_fps,
-            status.last_received_at,
-        )
+        self._status = replace(self._status, state="Fault", reason=reason)
         self._stop.set()
 
     def _fault(self, reason: str) -> None:
         with self._lock:
             self._fault_locked(reason)
 
-    def _publish(self, frame: CameraFrame, backend: int | None, fps: float) -> None:
+    def _publish(self, frame: CameraFrame, backend: int | None, fps: float, received_fps: float) -> None:
         with self._lock:
             if self._status.state == "Fault" or self._stop.is_set():
                 return
@@ -445,6 +530,7 @@ class CameraPreview:
                 height,
                 fps,
                 frame.received_at,
+                received_fps,
             )
             try:
                 self.frames.get_nowait()
@@ -462,9 +548,25 @@ class CameraPreview:
             backend_value = properties.get("backend")
             backend = int(backend_value) if backend_value is not None else None
             fps = float(properties.get("fps") or 0)
+            recent_frames: deque[float] = deque(maxlen=24)
+            previous: _ObservationTiming | None = None
+
+            def timing_detail() -> str:
+                observe_ns = perf_counter_ns() - observe_start
+                if previous is None:
+                    return ""
+                current = _ObservationTiming(frame_id, received_at, read_end, read_end - read_start, observe_ns)
+                return (
+                    f"Camera timing: camera={self.index}\nprevious={previous}\ncurrent={current}\n"
+                    f"monotonic_delta_s={received_at - previous.received_at!r} "
+                    f"read_completion_delta_ns={read_end - previous.read_end_ns}"
+                )
+
             frame_id = 0
             while not self._stop.is_set():
+                read_start = perf_counter_ns()
                 image = camera.read()
+                read_end = perf_counter_ns()
                 received_at = self._clock()
                 status = self.status
                 if status.state == "Fault" or self._stop.is_set():
@@ -474,15 +576,27 @@ class CameraPreview:
                 owned = image.copy()
                 owned.flags.writeable = False
                 frame = CameraFrame(frame_id, received_at, owned)
+                recent_frames.append(received_at)
+                span = recent_frames[-1] - recent_frames[0]
+                received_fps = (len(recent_frames) - 1) / span if len(recent_frames) >= 4 and span > 0 else 0
                 trial = self.trial
                 if trial is not None:
                     result = trial.result
                     if result is None or result.state != SyncState.LOST:
+                        observe_start = perf_counter_ns()
                         try:
-                            trial.observe(frame)
+                            trial.observe(frame, timing_detail=timing_detail)
                         except SynchronizationFault as error:
+                            fault = trial.result
+                            if fault is not None and fault.camera_timing:
+                                logger.warning("%s", fault.camera_timing)
                             logger.warning("Synchronization stopped; camera preview continues: %s", error)
-                self._publish(frame, backend, fps if isfinite(fps) else 0)
+                        else:
+                            observe_ns = perf_counter_ns() - observe_start
+                            previous = _ObservationTiming(
+                                frame_id, received_at, read_end, read_end - read_start, observe_ns
+                            )
+                self._publish(frame, backend, fps if isfinite(fps) else 0, received_fps)
                 frame_id += 1
         except (OSError, RuntimeError, ValueError, TypeError, cv2.error) as error:
             self._fault(f"Camera unavailable: {error}")

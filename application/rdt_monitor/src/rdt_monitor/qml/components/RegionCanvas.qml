@@ -9,6 +9,8 @@ Item {
     property bool editable: true
     property color regionColor: theme.colors.inspectionRoi
     property string regionLabel: "Inspection ROI"
+    property bool showRegionLabels: true
+    property bool selectBackgroundOnClick: false
     property string emptyText: "Open an image, then draw an inspection ROI"
     property var backgroundRegions: []
     property var draft: []
@@ -47,11 +49,11 @@ Item {
                     width: otherLabel.implicitWidth + 8; height: 20
                     readonly property bool fitsAbove: parent.y >= height
                     readonly property bool fitsBelow: parent.y + parent.height + height <= imageArea.height
-                    visible: fitsAbove || fitsBelow
+                    visible: (canvas.showRegionLabels || modelData.showLabel === true) && (fitsAbove || fitsBelow)
                     x: Math.max(-parent.x, Math.min(0, imageArea.width - parent.x - width))
                     y: fitsAbove ? -height : parent.height
                     color: canvas.theme.colors.overlayBackground
-                    Label { id: otherLabel; anchors.centerIn: parent; text: modelData.label; color: canvas.theme.colors[modelData.colorRole]; font.pixelSize: 11 }
+                    Label { id: otherLabel; anchors.centerIn: parent; text: modelData.label ?? ""; color: canvas.theme.colors[modelData.colorRole]; font.pixelSize: 11 }
                 }
             }
         }
@@ -70,7 +72,7 @@ Item {
                 width: roiLabel.implicitWidth + 8; height: 20
                 readonly property bool fitsAbove: parent.y >= height
                 readonly property bool fitsBelow: parent.y + parent.height + height <= imageArea.height
-                visible: fitsAbove || fitsBelow
+                visible: canvas.showRegionLabels && (fitsAbove || fitsBelow)
                 x: Math.max(-parent.x, Math.min(0, imageArea.width - parent.x - width))
                 y: fitsAbove ? -height : parent.height
                 color: canvas.theme.colors.overlayBackground
@@ -95,21 +97,30 @@ Item {
             anchors.fill: parent
             enabled: canvas.editable && !!canvas.source && width > 0 && height > 0
             preventStealing: true
+            cursorShape: Qt.CrossCursor
             property real originX
             property real originY
             property var original: []
             property string operation: "draw"
+            property var pendingRegion: null
+            property bool dragged: false
             function bounded(value) { return Math.max(0, Math.min(1, value)) }
             onPressed: function(mouse) {
                 originX = bounded(mouse.x / width)
                 originY = bounded(mouse.y / height)
                 original = canvas.region.slice()
+                pendingRegion = null
+                dragged = false
                 let selectedHit = original.length === 4 && originX >= original[0] - 9 / width && originX <= original[0] + original[2] + 9 / width && originY >= original[1] - 9 / height && originY <= original[1] + original[3] + 9 / height
                 if (!selectedHit) {
                     for (let other of canvas.backgroundRegions) {
                         if (other.selectable && originX >= other.left && originX <= other.left + other.width && originY >= other.top && originY <= other.top + other.height) {
-                            canvas.regionSelected(other.role)
-                            original = [other.left, other.top, other.width, other.height]
+                            if (canvas.selectBackgroundOnClick) {
+                                pendingRegion = other
+                            } else {
+                                canvas.regionSelected(other.role)
+                                original = [other.left, other.top, other.width, other.height]
+                            }
                             break
                         }
                     }
@@ -129,11 +140,15 @@ Item {
                         if (!operation) operation = "move"
                     }
                 }
-                canvas.draft = operation === "draw" ? [originX, originY, 0, 0] : original.slice()
+                if (!canvas.selectBackgroundOnClick)
+                    canvas.draft = operation === "draw" ? [originX, originY, 0, 0] : original.slice()
             }
             onPositionChanged: function(mouse) {
                 if (!pressed) return
                 let px = bounded(mouse.x / width), py = bounded(mouse.y / height)
+                if (!dragged && canvas.selectBackgroundOnClick
+                    && Math.hypot((px - originX) * width, (py - originY) * height) < 3) return
+                dragged = true
                 if (operation === "draw") {
                     canvas.draft = [Math.min(px, originX), Math.min(py, originY), Math.abs(px - originX), Math.abs(py - originY)]
                 } else if (operation === "move") {
@@ -150,8 +165,12 @@ Item {
             onReleased: {
                 let selected = canvas.draft.slice()
                 canvas.draft = []
-                if (selected.length === 4 && selected[2] > 0 && selected[3] > 0)
+                if (!dragged && pendingRegion !== null) {
+                    canvas.regionSelected(pendingRegion.role)
+                } else if (dragged && selected.length === 4 && selected[2] > 0 && selected[3] > 0
+                    && selected.some((value, index) => value !== original[index])) {
                     canvas.regionEdited(selected[0], selected[1], selected[2], selected[3])
+                }
             }
             onCanceled: canvas.draft = []
         }

@@ -4,7 +4,7 @@
 import { useRef, useState } from 'react';
 
 import { $api } from '@anomalib-studio/api';
-import { ActionButton, Flex, Item, Key, Loading, Picker, TextField } from '@geti-ui/ui';
+import { ActionButton, Flex, Item, Key, Loading, NumberField, Picker, TextField } from '@geti-ui/ui';
 import { Refresh } from '@geti-ui/ui/icons';
 import { isEmpty } from 'lodash-es';
 
@@ -17,7 +17,19 @@ type UsbCameraFieldsProps = {
 const findDeviceName = (devices: { id: number; name: string }[], deviceId: number): string | undefined =>
     devices.find(({ id }) => id === deviceId)?.name;
 
+const exposureFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
+const exposureOptions = [
+    { id: 'driver', label: 'Keep driver setting' },
+    { id: 'auto', label: 'Automatic' },
+    ...Array.from({ length: 17 }, (_, index) => {
+        const step = index - 16;
+        return { id: String(step), label: `${exposureFormatter.format(1000 * 2 ** step)} ms` };
+    }),
+];
+
 export const UsbCameraFields = ({ defaultState }: UsbCameraFieldsProps) => {
+    const [width, setWidth] = useState(defaultState.width ?? NaN);
+    const [height, setHeight] = useState(defaultState.height ?? NaN);
     const [userOverrideName, setUserOverrideName] = useState<string | null>(
         isEmpty(defaultState.name) ? null : defaultState.name
     );
@@ -89,6 +101,49 @@ export const UsbCameraFields = ({ defaultState }: UsbCameraFieldsProps) => {
                     {isRefetching ? <Loading mode={'inline'} size='S' /> : <Refresh />}
                 </ActionButton>
             </Flex>
+
+            <Flex gap='size-100' wrap>
+                <NumberField
+                    flex='1'
+                    label='Width (px)'
+                    name='width'
+                    minValue={1}
+                    maxValue={16384}
+                    step={1}
+                    isRequired={Number.isFinite(height)}
+                    value={width}
+                    onChange={setWidth}
+                />
+                <NumberField
+                    flex='1'
+                    label='Height (px)'
+                    name='height'
+                    minValue={1}
+                    maxValue={16384}
+                    step={1}
+                    isRequired={Number.isFinite(width)}
+                    value={height}
+                    onChange={setHeight}
+                />
+            </Flex>
+            <NumberField
+                label='Capture frame rate (FPS)'
+                name='capture_fps'
+                minValue={1}
+                maxValue={1000}
+                step={1}
+                defaultValue={defaultState.capture_fps ?? undefined}
+                description='Leave blank to use the camera’s default frame rate.'
+            />
+            <Picker
+                label='Exposure (Windows)'
+                name='exposure'
+                defaultSelectedKey={String(defaultState.exposure ?? 'driver')}
+                items={exposureOptions}
+                description='Available exposure times depend on the camera driver.'
+            >
+                {(option) => <Item key={option.id}>{option.label}</Item>}
+            </Picker>
         </Flex>
     );
 };

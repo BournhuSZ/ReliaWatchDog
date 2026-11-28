@@ -22,7 +22,7 @@ from rdt_monitor.detection import DetectionSettings
 from rdt_monitor.domain import SyncConfig
 from rdt_monitor.failure_policy import FailurePolicy
 from rdt_monitor.lifecycle import InspectionOutcome
-from rdt_monitor.replay import MarkerAppearance, Region, ReplayRecipe
+from rdt_monitor.replay import MAX_CHECKPOINTS, MarkerAppearance, MarkerCheckpoint, Region, ReplayRecipe
 
 
 def _object(value: object, keys: set[str]) -> dict[str, object]:
@@ -282,7 +282,7 @@ class StoredRecipe:
             raise ValueError("Recipe image dimensions must be in [1, 65535]")
         if self.recipe.marker == self.recipe.position:
             raise ValueError("Start and position regions must be distinct")
-        for region in (self.recipe.marker, self.recipe.position):
+        for region in (self.recipe.marker, self.recipe.position, *(mark.region for mark in self.recipe.checkpoints)):
             if int((region.left + region.width) * self.image_width) <= int(region.left * self.image_width) or int(
                 (region.top + region.height) * self.image_height
             ) <= int(region.top * self.image_height):
@@ -303,6 +303,8 @@ def save_recipe(path: Path, stored: StoredRecipe) -> None:
     document.pop("detector")
     document.pop("profile")
     document.pop("specimen")
+    if not stored.recipe.checkpoints:
+        document["recipe"].pop("checkpoints")
     if stored.recipe.marker_appearance is None:
         document["recipe"].pop("marker_appearance")
         document["recipe"].pop("position_appearance")
@@ -370,28 +372,11 @@ def load_recipe(path: Path) -> StoredRecipe:
     specimen_id = document["specimen_id"]
     if not isinstance(specimen_id, str):
         raise ValueError("Recipe specimen ID must be text")
-    fields = {"synchronization", "marker", "position", "brightness", "absent_fraction", "present_fraction"}
-    if not isinstance(document["recipe"], dict):
+    raw_settings = document["recipe"]
+    if not isinstance(raw_settings, dict):
         raise ValueError("Recipe settings must be an object")
-    has_appearance = version == 2 or (version in (3, 4, 5, 6) and "marker_appearance" in document["recipe"])
-    if has_appearance:
-        fields |= {"marker_appearance", "position_appearance"}
-    settings = _object(document["recipe"], fields)
-    timing = _object(settings["synchronization"], {"stable_frames", "max_gap_seconds", "cycle_timeout_seconds"})
-    recipe = ReplayRecipe(
-        synchronization=SyncConfig(
-            _integer(timing["stable_frames"]),
-            _number(timing["max_gap_seconds"]),
-            _number(timing["cycle_timeout_seconds"]),
-        ),
-        marker=_region(settings["marker"]),
-        position=_region(settings["position"]),
-        brightness=_integer(settings["brightness"]),
-        absent_fraction=_number(settings["absent_fraction"]),
-        present_fraction=_number(settings["present_fraction"]),
-        marker_appearance=_appearance(settings["marker_appearance"]) if has_appearance else None,
-        position_appearance=_appearance(settings["position_appearance"]) if has_appearance else None,
-    )
+    has_appearance = version == 2 or (version in (3, 4, 5, 6) and "marker_appearance" in raw_settings)
+    recipe = _marker_settings(raw_settings, has_appearance=has_appearance)
     detector = None
     if version in (3, 4) or (version in (5, 6) and document["detector"] is not None):
         fields = {"model_file", "model_sha256", "weights_sha256", "region", "threshold"}
@@ -431,6 +416,65 @@ def load_recipe(path: Path) -> StoredRecipe:
     )
 
 
+def _marker_settings(raw: object, *, has_appearance: bool) -> ReplayRecipe:
+    fields = {"synchronization", "marker", "position", "brightness", "absent_fraction", "present_fraction"}
+    if has_appearance:
+        fields |= {"marker_appearance", "position_appearance"}
+    if isinstance(raw, dict) and "checkpoints" in raw:
+        fields.add("checkpoints")
+    settings = _object(raw, fields)
+    raw_checkpoints = settings.get("checkpoints", [])
+    if not isinstance(raw_checkpoints, (tuple, list)) or len(raw_checkpoints) > MAX_CHECKPOINTS:
+        raise ValueError("A recipe supports up to three checkpoints")
+    checkpoints = []
+    for value in raw_checkpoints:
+        checkpoint = _object(value, {"region", "appearance", "at_return"})
+        if not isinstance(checkpoint["at_return"], bool):
+            raise ValueError("A mark must be configured for motion or return")
+        checkpoints.append(
+            MarkerCheckpoint(_region(checkpoint["region"]), _appearance(checkpoint["appearance"]), checkpoint["at_return"])
+        )
+    timing = _object(settings["synchronization"], {"stable_frames", "max_gap_seconds", "cycle_timeout_seconds"})
+    return ReplayRecipe(
+        synchronization=SyncConfig(
+            _integer(timing["stable_frames"]),
+            _number(timing["max_gap_seconds"]),
+            _number(timing["cycle_timeout_seconds"]),
+        ),
+        marker=_region(settings["marker"]),
+        position=_region(settings["position"]),
+        brightness=_integer(settings["brightness"]),
+        absent_fraction=_number(settings["absent_fraction"]),
+        present_fraction=_number(settings["present_fraction"]),
+        marker_appearance=_appearance(settings["marker_appearance"]) if has_appearance else None,
+        position_appearance=_appearance(settings["position_appearance"]) if has_appearance else None,
+        checkpoints=tuple(checkpoints),
+    )
+
+
+def parse_confirmed_marker_setup(raw: object) -> StoredRecipe:
+    """Validate an embedded collection snapshot that contains no detector."""
+    document = _object(raw, {"specimen_id", "recipe", "image_width", "image_height", "detector", "profile", "specimen"})
+    if document["detector"] is not None:
+        raise ValueError("Confirmed collection markers cannot contain a detector")
+    fields = {"synchronization", "marker", "position", "brightness", "absent_fraction", "present_fraction",
+              "marker_appearance", "position_appearance"}
+    if isinstance(document["recipe"], dict) and "checkpoints" in document["recipe"]:
+        fields.add("checkpoints")
+    settings = _object(document["recipe"], fields)
+    has_appearance = settings["marker_appearance"] is not None or settings["position_appearance"] is not None
+    if not has_appearance:
+        settings = {key: value for key, value in settings.items() if not key.endswith("_appearance")}
+    return StoredRecipe(
+        _text(document["specimen_id"]),
+        _marker_settings(settings, has_appearance=has_appearance),
+        _integer(document["image_width"]),
+        _integer(document["image_height"]),
+        profile=RecipeProfile(**document["profile"]) if document["profile"] is not None else None,
+        specimen=SpecimenDetails(**document["specimen"]),
+    )
+
+
 def specimen_setup(
     original: StoredRecipe, specimen_id: str, recipe: ReplayRecipe, details: SpecimenDetails
 ) -> StoredRecipe:
@@ -454,6 +498,7 @@ def specimen_setup(
         position=original.recipe.position,
         marker_appearance=original.recipe.marker_appearance,
         position_appearance=original.recipe.position_appearance,
+        checkpoints=original.recipe.checkpoints,
     )
     if unchanged != original.recipe:
         raise ValueError("Save a new recipe revision or update the current recipe before using changed timing settings")
@@ -536,6 +581,7 @@ def save_run_setup(
     *,
     failure_policy: FailurePolicy | None = None,
     capture_stability: dict[str, float] | None = None,
+    save_cycle_photos: bool = False,
 ) -> Path:
     """Persist a run's complete setup before accepting camera cycles.
 
@@ -546,6 +592,7 @@ def save_run_setup(
         source (Path | None): Reusable recipe selected for this run.
         failure_policy (FailurePolicy | None): Frozen station failure response.
         capture_stability (dict[str, float] | None): Inspection ROI settling limits, if enabled.
+        save_cycle_photos (bool): Whether this run requests a full frame for each counted cycle.
 
     Returns:
         Path: Run setup snapshot, separate from reusable recipe files.
@@ -566,9 +613,15 @@ def save_run_setup(
         "schema_version": 1,
         "qualified": False,
         "run_id": run_id,
+        "run_mode": "count_and_inspect" if stored.detector is not None else "counting_only",
+        "save_cycle_photos": save_cycle_photos,
         "setup_id": uuid4().hex,
         "recorded_utc": datetime.now(UTC).isoformat(),
-        "verification": "Operator-declared marker, inspection crop and test-cycle check; not qualification",
+        "verification": (
+            "Operator-declared marker, inspection crop and test-cycle check; not qualification"
+            if stored.detector is not None
+            else "Operator-declared marker and test-cycle check; not qualification"
+        ),
         "recipe_source": str(source.resolve()) if source is not None else None,
         "recipe_sha256": file_digest(source) if source is not None else None,
         "setup": asdict(stored),

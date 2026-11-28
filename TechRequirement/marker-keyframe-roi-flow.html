@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双标记、关键帧、循环计数与 ROI 判定 | ReliaWatchDog</title>
+  <style>
+    :root {
+      --paper: #eef1f5;
+      --surface: #fff;
+      --ink: #172433;
+      --muted: #5e6a77;
+      --line: #c5ced8;
+      --accent: #175da8;
+      --accent-tint: #dceafb;
+      --fault: #b4233c;
+      --fault-tint: #fff5f6;
+      color-scheme: light;
+      font-family: "IBM Plex Sans", Inter, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); }
+    main { max-width: 1376px; margin: 0 auto; padding: 36px 24px 48px; }
+    header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+    .brand { display: grid; place-items: center; flex: 0 0 48px; height: 48px; border-radius: 10px; background: var(--accent); color: white; font-size: 15px; font-weight: 700; }
+    .kicker { margin: 0 0 4px; color: var(--accent); font-size: 14px; font-weight: 600; }
+    h1 { margin: 0; font-size: clamp(24px, 3.1vw, 38px); letter-spacing: -.02em; line-height: 1.25; }
+    header p:last-child { margin: 8px 0 0; color: var(--muted); font-size: 15px; line-height: 1.6; }
+    figure { margin: 0; }
+    .diagram-container { width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+    svg { display: block; width: 100%; min-width: 1280px; }
+    .flow-line { fill: none; stroke: #5e6a77; stroke-width: 2; marker-end: url(#flow-arrow); }
+    .return-line { stroke-dasharray: 6 5; }
+    .node { fill: #fff; stroke: #a3b0bd; stroke-width: 1.5; }
+    .decision { fill: #f0f3f6; stroke: #5e6a77; stroke-width: 1.5; }
+    .focus-node { fill: #dceafb; stroke: #175da8; stroke-width: 2; }
+    .fault-node { fill: #fff5f6; stroke: #b4233c; stroke-width: 1.5; }
+    .node-title { font-size: 19px; font-weight: 700; fill: #172433; }
+    .node-detail { font-size: 14px; fill: #465462; }
+    .scene-label { font-size: 14px; font-weight: 650; fill: #175da8; }
+    .branch-label { font-size: 14px; font-weight: 600; fill: #465462; }
+    .mask { fill: #fff; }
+    figcaption { margin: 10px 2px 0; color: var(--muted); font-size: 14px; line-height: 1.65; }
+    .details { display: grid; grid-template-columns: 1fr 1.15fr; gap: 16px; margin-top: 24px; }
+    .detail { padding: 20px 22px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+    .detail h2 { margin: 0 0 10px; font-size: 20px; }
+    .detail p { margin: 8px 0; line-height: 1.72; font-size: 14px; }
+    .example { grid-column: 1 / -1; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; min-width: 620px; border-collapse: collapse; font-size: 14px; line-height: 1.55; }
+    th { text-align: left; background: var(--paper); }
+    th, td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    td:first-child { white-space: nowrap; font-feature-settings: "tnum"; }
+    footer { margin: 20px 0 0; color: var(--muted); font-size: 14px; line-height: 1.8; }
+    a { color: var(--accent); text-underline-offset: .18em; }
+    code { font-family: Consolas, "Courier New", monospace; }
+    @media (max-width: 760px) {
+      main { padding: 24px 14px; }
+      .details { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media print {
+      main { max-width: none; padding: 0; }
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+      figure, .detail { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">RDT</div>
+    <div>
+      <p class="kicker">ReliaWatchDog · 相机同步与实时检测</p>
+      <h1>从双标记到关键帧、计数与 ROI 判定</h1>
+      <p>逐帧识别 Start 和 Position，确认一次完整的弯折循环，再用同一帧完成可追溯的检测。</p>
+    </div>
+  </header>
+
+  <figure>
+    <div class="diagram-container" tabindex="0" aria-label="可横向滚动的流程图">
+      <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="marker-keyframe-roi-flow-title marker-keyframe-roi-flow-desc">
+        <title id="marker-keyframe-roi-flow-title">双标记识别、关键帧选取、循环计数与 ROI 判定</title>
+        <desc id="marker-keyframe-roi-flow-desc">相机逐帧识别两个标记，实时检测启用时先检查 ROI 稳定性，循环完成后使用当前帧并按运行模式分流，同步失败时等待操作员显式重启。</desc>
+        <defs>
+          <marker id="flow-arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#5e6a77"/></marker>
+        </defs>
+
+        <text x="116" y="24" class="scene-label">同步与计数</text>
+        <text x="824" y="24" class="scene-label">异常分支与检测输出</text>
+        <path d="M332 96 V120" class="flow-line"/>
+        <path d="M332 188 V212" class="flow-line"/>
+        <path d="M332 304 V332" class="flow-line"/>
+        <path d="M548 380 H824" class="flow-line"/>
+        <path d="M332 428 V452" class="flow-line"/>
+        <path d="M116 500 H68 Q60 500 60 492 V162 Q60 154 68 154 H116" class="flow-line return-line"/>
+        <path d="M332 548 V576" class="flow-line"/>
+        <path d="M548 608 H692 Q700 608 700 600 V554 Q700 546 708 546 H824" class="flow-line"/>
+        <path d="M548 648 H824" class="flow-line"/>
+
+        <rect x="568" y="354" width="176" height="20" class="mask"/>
+        <text x="574" y="369" class="branch-label">否 · 断帧、超时等</text>
+        <rect x="340" y="431" width="36" height="18" class="mask"/>
+        <text x="346" y="445" class="branch-label">是</text>
+        <rect x="68" y="428" width="132" height="20" class="mask"/>
+        <text x="74" y="443" class="branch-label">否 · 读取下一帧</text>
+        <rect x="340" y="554" width="36" height="18" class="mask"/>
+        <text x="346" y="568" class="branch-label">是</text>
+        <rect x="708" y="520" width="108" height="20" class="mask"/>
+        <text x="714" y="535" class="branch-label">实时缺陷检测</text>
+        <rect x="608" y="622" width="100" height="20" class="mask"/>
+        <text x="614" y="637" class="branch-label">仅计数模式</text>
+
+        <rect x="116" y="36" width="432" height="60" rx="24" class="node"/>
+        <text x="332" y="61" text-anchor="middle" class="node-title">确认相机与运行设置</text>
+        <text x="332" y="82" text-anchor="middle" class="node-detail">冻结画面，圈定 Start 和 Position，确认配方与时序</text>
+
+        <rect x="116" y="120" width="432" height="68" rx="8" class="node"/>
+        <text x="140" y="148" class="node-title">读取下一张相机原始帧</text>
+        <text x="140" y="173" class="node-detail">保留源帧编号 frame_id、读取时刻和原始图像</text>
+
+        <rect x="116" y="212" width="432" height="92" rx="8" class="node"/>
+        <text x="140" y="239" class="node-title">识别两块标记区域</text>
+        <text x="140" y="263" class="node-detail">分别判为可见、消失或不确定</text>
+        <text x="140" y="285" class="node-detail">实时检测时，两标记可见后还需通过 ROI 稳定检查</text>
+
+        <g aria-hidden="true">
+          <rect x="824" y="48" width="408" height="196" rx="8" fill="#f0f3f6"/>
+          <text x="848" y="80" class="node-title">画面里的三个区域</text>
+          <rect x="848" y="101" width="12" height="12" rx="2" fill="none" stroke="#3b82f6" stroke-width="2"/>
+          <text x="872" y="112" class="node-detail">Start 蓝框　识别起始标记</text>
+          <rect x="848" y="137" width="12" height="12" rx="2" fill="none" stroke="#c48a04" stroke-width="2"/>
+          <text x="872" y="148" class="node-detail">Position 黄框　识别位置标记</text>
+          <rect x="848" y="173" width="12" height="12" rx="2" fill="none" stroke="#08869b" stroke-width="2"/>
+          <text x="872" y="184" class="node-detail">Inspection ROI 青框　检查稳定与缺陷</text>
+          <text x="848" y="218" class="node-detail">蓝框和黄框共同确认回位，青框选中待检区域。</text>
+        </g>
+
+        <polygon points="332,332 548,380 332,428 116,380" class="decision"/>
+        <text x="332" y="376" text-anchor="middle" class="node-title">同步检查通过？</text>
+        <text x="332" y="399" text-anchor="middle" class="node-detail">帧号连续，时间有效，等待未超限</text>
+
+        <rect x="824" y="344" width="408" height="72" rx="24" class="fault-node"/>
+        <text x="848" y="373" class="node-title">同步丢失并锁存</text>
+        <text x="848" y="397" class="node-detail">暂停计数。查看原因，重新确认后选择 Restart</text>
+
+        <polygon points="332,452 548,500 332,548 116,500" class="decision"/>
+        <text x="332" y="493" text-anchor="middle" class="node-title">完整弯折循环已成立？</text>
+        <text x="332" y="515" text-anchor="middle" class="node-detail">双标可见 → 各自稳定消失 → 双标稳定回归</text>
+
+        <rect x="116" y="576" width="432" height="96" rx="8" class="focus-node"/>
+        <text x="140" y="606" class="node-title">确认当前帧为关键帧</text>
+        <text x="140" y="632" class="node-detail">Observed cycles +1。记录当前帧编号和时间</text>
+        <text x="140" y="654" class="node-detail">清除本轮消失记录，继续读取下一轮相机帧</text>
+
+        <rect x="824" y="504" width="408" height="84" rx="8" class="node"/>
+        <text x="848" y="531" class="node-title">在同一关键帧裁剪并检测 ROI</text>
+        <text x="848" y="555" class="node-detail">复制确切帧入队，裁剪配方 ROI，执行模型推理</text>
+        <text x="848" y="577" class="node-detail">评分判定与证据保存完成后，更新检测结果</text>
+
+        <rect x="824" y="616" width="408" height="64" rx="8" class="node"/>
+        <text x="848" y="643" class="node-title">记录已观察循环</text>
+        <text x="848" y="665" class="node-detail">更新观察计数，本轮计入未检测</text>
+
+        <line x1="116" y1="696" x2="1232" y2="696" stroke="#c5ced8"/>
+        <text x="116" y="714" class="node-detail">圆角终点表示开始或同步丢失　·　矩形表示处理　·　菱形表示条件判断　·　虚线回到下一帧</text>
+      </svg>
+    </div>
+    <figcaption>正常运行时对每张相机帧重复检查。短暂模糊会打断对应标记的连续帧累计。帧号跳跃、超时或长时间不确定会进入同步丢失分支。</figcaption>
+  </figure>
+
+  <section class="details" aria-label="判定细节">
+    <article class="detail">
+      <h2>标记如何被确认</h2>
+      <p><strong>参考从哪里来。</strong> 在两枚实体标记都清楚可见的冻结画面中画蓝色 Start 框和黄色 Position 框。默认的 Mark appearance 模式分别保存两块灰度外观。</p>
+      <p><strong>如何判可见。</strong> 每帧在各自的固定框里匹配外观。相关分数 ≥ 0.80 为可见，≤ 0.40 为消失，中间为不确定。不确定会清空该标记的连续帧计数。</p>
+      <p><strong>如何计一次。</strong> 初始双标记都连续可见后，每个标记至少有一段连续消失，再等两个标记都连续可见。消失和回归可以先后发生。</p>
+      <p><strong>何时判同步丢失。</strong> 帧号跳跃、帧间隔超限、标记持续不确定或循环逾期都会触发。首轮超时从首次稳定消失算起，后续从上一轮完成算起。</p>
+    </article>
+    <article class="detail">
+      <h2>ROI 的两次判定</h2>
+      <p><strong>取帧前判稳定。</strong> 实时缺陷检测模式下，两标记都可见后，系统比较检测 ROI 和稳定窗口起点的灰度图。平均灰度变化 ≤ 3/255 并持续至少 0.35 秒才通过。移动会重开窗口，标记消失或不确定会重置窗口。等待期间 Position 累计清零。</p>
+      <p><strong>取帧后判缺陷。</strong> 用同一原图的配方 ROI 评分。分数 &lt; 阈值 − 复核边界记为未发现缺陷，分数 &gt; 阈值 + 复核边界记为缺陷，中间含边界记为需复核。</p>
+      <p><strong>如何记录。</strong> 有效结果和成功保存的证据一起计为已检测。证据以同一帧生成，可含原图、ROI 裁剪、热图及帧编号。队列满、推理或保存失败的循环记为未检测，已观察计数仍保留。</p>
+    </article>
+    <article class="detail example">
+      <h2>逐帧例子</h2>
+      <p>假设两个标记都已完成稳定消失，配方要求连续 3 帧。第 100 帧开始两标都能被识别，实时检测模式的 ROI 第 112 帧才首次通过稳定检查。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">源帧</th><th scope="col">仅计数模式</th><th scope="col">实时缺陷检测模式</th></tr></thead>
+          <tbody>
+            <tr><td>100–101</td><td>两标记分别累计到第 2 帧</td><td>等待 ROI 稳定，Position 累计保持为 0</td></tr>
+            <tr><td>102</td><td><strong>双标各到 3 帧，当前帧确认循环并加 1</strong></td><td>ROI 仍在等待，本轮暂未计数</td></tr>
+            <tr><td>112–113</td><td>读取下一轮相机帧</td><td>ROI 通过，Position 从 1 累计到 2</td></tr>
+            <tr><td>114</td><td>读取下一轮相机帧</td><td><strong>Position 到 3 帧，当前帧确认循环并加 1。用第 114 帧检测 ROI</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </section>
+
+  <footer>
+    <p>依据当前 ReliaWatchDog 实现。图中第 100 到第 114 帧用于示例，实际间隔由相机采集时序和配方确定。</p>
+    <p>实现位置　<a href="../application/rdt_monitor/src/rdt_monitor/replay.py">标记外观匹配</a> ·
+      <a href="../application/rdt_monitor/src/rdt_monitor/synchronization.py">循环状态机</a> ·
+      <a href="../application/rdt_monitor/src/rdt_monitor/camera.py">ROI 稳定窗口与相机取帧</a> ·
+      <a href="../application/rdt_monitor/src/rdt_monitor/live.py">实时检测与证据</a> ·
+      <a href="../application/rdt_monitor/src/rdt_monitor/recipes.py">判定阈值</a></p>
+  </footer>
+</main>
+</body>
+</html>

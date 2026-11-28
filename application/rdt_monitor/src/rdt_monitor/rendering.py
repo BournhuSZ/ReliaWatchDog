@@ -20,11 +20,14 @@ def inspection_overlay(result: DetectionResult) -> Image:
     """
     image = result.source_image.copy()
     left, top, right, bottom = result.settings.region.pixels(image)
-    colors = np.zeros((bottom - top, right - left, 3), dtype=np.float32)
-    colors[..., 2] = 255
-    colors[..., 1] = 115 * (1 - result.anomaly_map)
-    alpha = (result.anomaly_map * 0.6)[..., None]
-    image[top:bottom, left:right] = np.clip(
-        image[top:bottom, left:right] * (1 - alpha) + colors * alpha, 0, 255
-    ).astype(np.uint8)
+    image[top:bottom, left:right] = roi_overlay(image[top:bottom, left:right], result.anomaly_map)
     return image
+
+
+def roi_overlay(image: Image, anomaly_map: np.ndarray) -> Image:
+    """Blend an aligned, normalized anomaly map into a copy of a BGR crop."""
+    colors = np.zeros(image.shape, dtype=np.float32)
+    colors[..., 2] = 255
+    colors[..., 1] = 115 * (1 - anomaly_map)
+    alpha = (anomaly_map * 0.6)[..., None]
+    return np.clip(image * (1 - alpha) + colors * alpha, 0, 255).astype(np.uint8)

@@ -162,6 +162,18 @@ class MarkerAppearance:
 
 
 @dataclass(frozen=True)
+class MarkerCheckpoint:
+    """An additional marker checked during motion or at the return pose."""
+
+    region: Region
+    appearance: MarkerAppearance
+    at_return: bool = False
+
+
+MAX_CHECKPOINTS = 3
+
+
+@dataclass(frozen=True)
 class ReplayRecipe:
     """Unqualified bright-marker experiment settings, not a production recipe.
 
@@ -188,6 +200,7 @@ class ReplayRecipe:
     present_fraction: float = 0.8
     marker_appearance: MarkerAppearance | None = None
     position_appearance: MarkerAppearance | None = None
+    checkpoints: tuple[MarkerCheckpoint, ...] = ()
 
     def __post_init__(self) -> None:
         if not 0 <= self.brightness <= 255:
@@ -196,6 +209,8 @@ class ReplayRecipe:
             raise ValueError("Bright fractions must satisfy 0 <= absent < present <= 1")
         if (self.marker_appearance is None) != (self.position_appearance is None):
             raise ValueError("Capture both start and position mark references")
+        if len(self.checkpoints) > MAX_CHECKPOINTS:
+            raise ValueError("A recipe supports up to five marks")
 
     def classify(self, image: Image, region: Region) -> MarkerState:
         """Classify captured appearance or legacy brightness; uncertainty is not absence.
@@ -209,12 +224,7 @@ class ReplayRecipe:
         """
         appearance = self.marker_appearance if region == self.marker else self.position_appearance
         if appearance is not None:
-            score = appearance.score(image, region)
-            if score >= 0.8:
-                return MarkerState.PRESENT
-            if score <= 0.4:
-                return MarkerState.ABSENT
-            return MarkerState.AMBIGUOUS
+            return self._classify_appearance(appearance, image, region)
         left, top, right, bottom = region.pixels(image)
         gray = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
         fraction = float(np.count_nonzero(gray >= self.brightness)) / gray.size
@@ -223,6 +233,36 @@ class ReplayRecipe:
         if fraction <= self.absent_fraction:
             return MarkerState.ABSENT
         return MarkerState.AMBIGUOUS
+
+    @staticmethod
+    def _classify_appearance(appearance: MarkerAppearance, image: Image, region: Region) -> MarkerState:
+        score = appearance.score(image, region)
+        if score >= 0.8:
+            return MarkerState.PRESENT
+        if score <= 0.4:
+            return MarkerState.ABSENT
+        return MarkerState.AMBIGUOUS
+
+    def classify_checkpoints(self, image: Image) -> tuple[MarkerState, ...]:
+        """Classify intermediate pose markers in their configured order."""
+        return tuple(
+            self._classify_appearance(mark.appearance, image, mark.region)
+            for mark in self.checkpoints
+            if not mark.at_return
+        )
+
+    @property
+    def motion_checkpoint_count(self) -> int:
+        """Number of marks that gate completion of a cycle."""
+        return sum(not mark.at_return for mark in self.checkpoints)
+
+    def classify_return_checks(self, image: Image) -> tuple[tuple[int, MarkerState], ...]:
+        """Classify optional return marks while retaining their displayed numbers."""
+        return tuple(
+            (number, self._classify_appearance(mark.appearance, image, mark.region))
+            for number, mark in enumerate(self.checkpoints, 3)
+            if mark.at_return
+        )
 
 
 def fixture_recipe() -> ReplayRecipe:
@@ -456,7 +496,7 @@ class ReplayPipeline:
 
     def _run(self) -> None:
         source: FrameSource | None = None
-        tracker = CycleSynchronizer(self.recipe.synchronization)
+        tracker = CycleSynchronizer(self.recipe.synchronization, checkpoints=self.recipe.motion_checkpoint_count)
         started = monotonic()
         first_time: float | None = None
         try:
@@ -476,7 +516,9 @@ class ReplayPipeline:
                 marker = self.recipe.classify(frame.image, self.recipe.marker)
                 position = self.recipe.classify(frame.image, self.recipe.position)
                 observation = Observation(
-                    frame.frame_id, frame.timestamp, marker, position == MarkerState.PRESENT, position_marker=position
+                    frame.frame_id, frame.timestamp, marker, position == MarkerState.PRESENT,
+                    position_marker=position, checkpoints=self.recipe.classify_checkpoints(frame.image),
+                    return_checks=self.recipe.classify_return_checks(frame.image),
                 )
                 result = tracker.observe(observation)
                 frame.image.flags.writeable = False

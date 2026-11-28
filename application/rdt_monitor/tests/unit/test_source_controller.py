@@ -90,7 +90,7 @@ def test_setup_is_committed_before_any_cycle_callback(source, recipe, tmp_path):
     committed = []
 
     def attach(settings, capture=None):
-        files = list(tmp_path.glob("run-*-setup.json"))
+        files = list(tmp_path.glob("run-*/run-*-setup.json"))
         assert len(files) == 1
         committed.append(json.loads(files[0].read_text()))
         original_attach(settings, capture)

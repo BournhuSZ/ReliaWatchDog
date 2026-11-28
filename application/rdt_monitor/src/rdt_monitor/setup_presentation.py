@@ -25,7 +25,7 @@ from rdt_monitor.recipes import (
     specimen_setup,
     update_managed_recipe,
 )
-from rdt_monitor.replay import MarkerAppearance, Region, ReplayRecipe
+from rdt_monitor.replay import MAX_CHECKPOINTS, MarkerAppearance, MarkerCheckpoint, Region, ReplayRecipe
 from rdt_monitor.replay_settings import parse_settings, settings_values
 from rdt_monitor.setup_choice import SetupChoice
 from rdt_monitor.timing_calibration import TimingCalibration
@@ -56,9 +56,14 @@ class SetupModel(QObject):
         self._source: Image | None = None
         self._image_url = self._error = self._validation = self._use_error = ""
         self._selection: tuple[StoredRecipe, Path] | None = None
+        self._counting_only = False
+        self._save_cycle_photos = False
         self._recipe: ReplayRecipe | None = None
         self._values: dict[str, object] = {}
         self._regions: list[Region | None] = [None, None]
+        self._checkpoint_references: list[MarkerAppearance | None] = []
+        self._check_at_return: list[bool] = []
+        self._checkpoint_source: Image | None = None
         self._coordinates = [[0.0] * 4, [0.0] * 4]
         self._active_role = 0
         self._use_references = True
@@ -70,7 +75,9 @@ class SetupModel(QObject):
     def status(self) -> dict[str, object]:
         """Return coherent setup-only values, validity and read-only model geometry."""
         detector = self._selection[0].detector if self._selection else None
+        inspect = detector is not None and not self._counting_only
         regions = [self._rectangle(region) for region in self._regions]
+        colors = ["startMarker", "positionMarker", *(f"checkpoint{i}" for i in range(1, len(regions) - 1))]
         background = [
             dict(
                 left=region.left,
@@ -78,14 +85,13 @@ class SetupModel(QObject):
                 width=region.width,
                 height=region.height,
                 role=role,
-                label="Start" if role == 0 else "Position",
-                colorRole="startMarker" if role == 0 else "positionMarker",
+                colorRole=colors[role],
                 selectable=True,
             )
             for role, region in enumerate(self._regions)
             if region is not None and role != self._active_role
         ]
-        if detector is not None:
+        if detector is not None and not self._counting_only:
             region = detector.region
             background.append(
                 dict(
@@ -95,6 +101,7 @@ class SetupModel(QObject):
                     height=region.height,
                     role=-1,
                     label="Inspection ROI / trained",
+                    showLabel=True,
                     colorRole="inspectionRoi",
                     selectable=False,
                 )
@@ -106,6 +113,11 @@ class SetupModel(QObject):
             imageSource=self._image_url,
             values=self._values.copy(),
             regions=regions,
+            markColors=colors,
+            canAddMark=self._open and len(regions) < 2 + MAX_CHECKPOINTS
+            and self._values.get("specimenId") != "TRAINING-COLLECTION",
+            canEditRegion=self._active_role < 2 or self._checkpoint_source is not None,
+            checkAtReturn=self._active_role >= 2 and self._check_at_return[self._active_role - 2],
             region=regions[self._active_role],
             coordinates=self._coordinates[self._active_role].copy(),
             role=self._active_role,
@@ -127,6 +139,8 @@ class SetupModel(QObject):
             error=self._error or self._validation or self._use_error,
             recipeFile=self._selection[1].name if self._selection else "Unsaved counting-only setup",
             bound=detector is not None,
+            inspect=inspect,
+            runMode="count_and_inspect" if inspect else "count_and_save" if self._save_cycle_photos else "count_only",
             detector=f"Model SHA-256: {detector.model_sha256}\nTraining ROI and model are fixed by the family recipe."
             if detector
             else "Counting only / no defect detector. Use Collect and train to bind a model.",
@@ -148,6 +162,8 @@ class SetupModel(QObject):
         self._save_notice = ""
         self._source.flags.writeable = False
         self._recipe, self._selection = recipe, None
+        self._counting_only = False
+        self._save_cycle_photos = False
         self._values = dict(
             settings_values(recipe),
             specimenId=specimen,
@@ -167,6 +183,9 @@ class SetupModel(QObject):
             else [None, None]
         )
         self._coordinates = [self._rectangle(region) if region else [0.0] * 4 for region in self._regions]
+        self._checkpoint_references = []
+        self._check_at_return = []
+        self._checkpoint_source = None
         self._active_role = 0
         self._error = ""
         self._choice = None
@@ -175,9 +194,7 @@ class SetupModel(QObject):
         try:
             if selection is not None:
                 self._load(*selection)
-            self._image_url = self.provider.publish("preview", self._source).replace(
-                "image://frames/", "image://setup/"
-            )
+            self._publish_frame(self._source)
             self._open = True
             self._update()
         except (OSError, ValueError):
@@ -203,6 +220,7 @@ class SetupModel(QObject):
 
     def _release(self) -> None:
         self._source = None
+        self._checkpoint_source = None
         self._image_url = ""
         self._open = False
         self.provider.clear()
@@ -222,7 +240,11 @@ class SetupModel(QObject):
         if stored.detector is not None:
             stored.detector.settings(path)
         self._recipe, self._selection = stored.recipe, (stored, path)
-        self._regions = [stored.recipe.marker, stored.recipe.position]
+        self._regions = [stored.recipe.marker, stored.recipe.position, *(mark.region for mark in stored.recipe.checkpoints)]
+        self._checkpoint_references = [mark.appearance for mark in stored.recipe.checkpoints]
+        self._check_at_return = [mark.at_return for mark in stored.recipe.checkpoints]
+        self._checkpoint_source = None
+        self._active_role = 0
         self._coordinates = [self._rectangle(region) for region in self._regions]
         self._values.update(settings_values(stored.recipe))
         self._values.update(
@@ -239,8 +261,15 @@ class SetupModel(QObject):
         self._use_references = True
 
     def _candidate(self) -> StoredRecipe:
-        if self._source is None or any(region is None for region in self._regions):
+        if self._source is None or any(region is None for region in self._regions[:2]):
             raise ValueError("Select both Start and Position marker regions")
+        checkpoints = []
+        for index, (region, reference, at_return) in enumerate(
+            zip(self._regions[2:], self._checkpoint_references, self._check_at_return, strict=True), 3
+        ):
+            if region is None or reference is None:
+                raise ValueError(f"Freeze a frame and draw Mark {index}, or remove it")
+            checkpoints.append(MarkerCheckpoint(region, reference, at_return))
         recipe = parse_settings(
             {**self._values, "start": self._rectangle(self._regions[0]), "position": self._rectangle(self._regions[1])},
             self._recipe,
@@ -273,6 +302,7 @@ class SetupModel(QObject):
                 )
         elif self._values["recognition"] != "brightness":
             raise ValueError("Choose appearance or legacy brightness recognition")
+        recipe = replace(recipe, checkpoints=tuple(checkpoints))
         detector = self._selection[0].detector if self._selection else None
         if detector is not None:
             detector = replace(
@@ -313,6 +343,8 @@ class SetupModel(QObject):
             self._selection,
             candidate.image_width,
             candidate.image_height,
+            counting_only=self._counting_only,
+            save_cycle_photos=self._save_cycle_photos,
         )
 
     def _update(self) -> None:
@@ -329,6 +361,26 @@ class SetupModel(QObject):
                     self._use_error = str(error)
         self.changed.emit()
 
+    @Slot(str)
+    def setRunMode(self, mode: str) -> None:
+        """Select the current run mode and require fresh operator confirmation."""
+        if not self._open or self._calibration is not None or self._values["specimenId"] == "TRAINING-COLLECTION":
+            return
+        if mode not in {"count_only", "count_and_save", "count_and_inspect"}:
+            return
+        bound = self._selection is not None and self._selection[0].detector is not None
+        if mode == "count_and_inspect" and not bound:
+            return
+        counting_only = mode != "count_and_inspect"
+        save_cycle_photos = mode == "count_and_save"
+        if (self._counting_only or not bound, self._save_cycle_photos) == (counting_only, save_cycle_photos):
+            return
+        self._counting_only = counting_only
+        self._save_cycle_photos = save_cycle_photos
+        self._confirmed = False
+        self._error = ""
+        self._update()
+
     @Slot(str, "QVariant")
     def editField(self, name: str, value: object) -> None:
         """Change an allowed draft field and require renewed confirmation."""
@@ -344,23 +396,94 @@ class SetupModel(QObject):
     @Slot(int)
     def selectRole(self, role: int) -> None:
         """Select a marker without changing its geometry or confirmation."""
-        if role in (0, 1) and self._open:
+        if self._open and 0 <= role < len(self._regions) and role != self._active_role:
             self._active_role = role
-            self.changed.emit()
+            self._checkpoint_source = None
+            self._error = ""
+            self._publish_frame(self._source)
+            if role >= 2:
+                self.freezeMarkFrame()
+            else:
+                self.changed.emit()
+
+    def _publish_frame(self, image: Image) -> None:
+        self._image_url = self.provider.publish("preview", image).replace("image://frames/", "image://setup/")
+
+    @Slot()
+    def addMark(self) -> None:
+        """Append an ordered checkpoint and select it for drawing."""
+        if not self.status["canAddMark"] or self._calibration is not None:
+            return
+        self._regions.append(None)
+        self._coordinates.append([0.0] * 4)
+        self._checkpoint_references.append(None)
+        self._check_at_return.append(False)
+        self._active_role = len(self._regions) - 1
+        self._checkpoint_source = None
+        self._confirmed = False
+        self.freezeMarkFrame()
+
+    @Slot()
+    def freezeMarkFrame(self) -> None:
+        """Freeze the live camera frame for the selected mark."""
+        if not self._open or self._active_role < 2 or self._calibration is not None:
+            return
+        controller = getattr(self.parent(), "controller", None)
+        frame = controller.last_frame if controller is not None else None
+        if frame is None or not 0 <= monotonic() - frame.received_at <= 1 or frame.image.shape != self._source.shape:
+            self._error = "Wait for a fresh camera frame at the mark's position"
+        else:
+            self._checkpoint_source = frame.image
+            self._publish_frame(frame.image)
+            self._error = ""
+        self._update()
+
+    @Slot(bool)
+    def setMarkReturnCheck(self, at_return: bool) -> None:
+        """Choose whether the selected mark gates motion or is checked at return."""
+        if self._open and self._active_role >= 2 and self._calibration is None:
+            index = self._active_role - 2
+            if self._check_at_return[index] != at_return:
+                self._check_at_return[index] = at_return
+                self._confirmed = False
+                self._update()
+
+    @Slot()
+    def removeMark(self) -> None:
+        """Remove the selected optional checkpoint and keep the two home marks."""
+        if not self._open or self._active_role < 2 or self._calibration is not None:
+            return
+        self._regions.pop(self._active_role)
+        self._coordinates.pop(self._active_role)
+        self._checkpoint_references.pop(self._active_role - 2)
+        self._check_at_return.pop(self._active_role - 2)
+        self._active_role = 0
+        self._checkpoint_source = None
+        self._confirmed = False
+        self._error = ""
+        self._publish_frame(self._source)
+        self._update()
 
     @Slot(float, float, float, float)
     def setRegion(self, left: float, top: float, width: float, height: float) -> None:
         """Validate the selected normalized rectangle; invalid geometry clears it."""
         if not self._open:
             return
-        if self._coordinates[self._active_role] == [left, top, width, height]:
+        role = self._active_role
+        if role >= 2 and self._checkpoint_source is None:
+            return
+        if role < 2 and self._coordinates[role] == [left, top, width, height]:
             return
         self._regions[self._active_role] = None
         self._coordinates[self._active_role] = [left, top, width, height]
         self._confirmed = False
         self._error = ""
         try:
-            self._regions[self._active_role] = Region(left, top, width, height)
+            region = Region(left, top, width, height)
+            self._regions[role] = region
+            if role >= 2:
+                self._checkpoint_references[role - 2] = None
+                self._checkpoint_references[role - 2] = MarkerAppearance.capture(self._checkpoint_source, region)
         except ValueError as error:
             self._error = str(error)
         self._update()
@@ -370,6 +493,8 @@ class SetupModel(QObject):
         """Clear only the selected marker, never the trained inspection ROI."""
         if self._open:
             self._regions[self._active_role] = None
+            if self._active_role >= 2:
+                self._checkpoint_references[self._active_role - 2] = None
             self._coordinates[self._active_role] = [0.0] * 4
             self._confirmed = False
             self._update()
@@ -402,6 +527,8 @@ class SetupModel(QObject):
             return
         try:
             self._load(load_recipe(Path(path)), Path(path))
+            self._publish_frame(self._source)
+            self._counting_only = self._save_cycle_photos
             self._confirmed = False
             self._error = ""
         except (OSError, ValueError) as error:
@@ -445,7 +572,7 @@ class SetupModel(QObject):
         self._calibration = None
         self._calibration_message = "Calibration stopped; timing settings unchanged."
         if self._source is not None:
-            self._image_url = self.provider.publish("preview", self._source)
+            self._publish_frame(self._checkpoint_source if self._checkpoint_source is not None else self._source)
         self.changed.emit()
 
     def observe_calibration(self, frame: CameraFrame | None) -> None:
@@ -467,7 +594,7 @@ class SetupModel(QObject):
             states = [recipe.classify(frame.image, region).value for region in (recipe.marker, recipe.position)]
             state = states[0] if states[0] == states[1] else "uncertain"
             self._calibration.observe(frame.frame_id, frame.received_at, state)
-            self._image_url = self.provider.publish("preview", frame.image)
+            self._publish_frame(frame.image)
             count = len(self._calibration.durations)
             self._calibration_message = (
                 f"Live calibration: {count}/3 cycles · Start {states[0]} · Position {states[1]}. "
@@ -477,7 +604,7 @@ class SetupModel(QObject):
                 values = self._calibration.recommend()
                 self._values.update({key: values[key] for key in ("stable", "gap", "timeout")})
                 self._calibration = None
-                self._image_url = self.provider.publish("preview", self._source)
+                self._publish_frame(self._checkpoint_source if self._checkpoint_source is not None else self._source)
                 self._calibration_message = (
                     f"Timing estimated at {values['fps']} FPS: {values['stable']} stable frames, "
                     f"gap {values['gap']} s, timeout {values['timeout']} s. "
@@ -488,7 +615,7 @@ class SetupModel(QObject):
         except (ValueError, OSError, TypeError) as error:
             self._calibration = None
             self._calibration_message = str(error)
-            self._image_url = self.provider.publish("preview", self._source)
+            self._publish_frame(self._checkpoint_source if self._checkpoint_source is not None else self._source)
         self.changed.emit()
 
     @Slot(str)
@@ -545,6 +672,7 @@ class SetupModel(QObject):
                 save_managed_recipe(Path(path), stored, source=source)
                 self._save_notice = f"Saved {Path(path).name}"
             self._load(stored, Path(path))
+            self._publish_frame(self._source)
             self._confirmed = False
             self._error = ""
         except (OSError, ValueError, TypeError) as error:
@@ -558,7 +686,7 @@ class SetupModel(QObject):
             return
         try:
             if not self._confirmed:
-                raise ValueError("Confirm the markers, inspection crop and test-cycle check first")
+                raise ValueError("Confirm the setup checks for the selected run mode first")
             self._choice = self._choice_for_run(self._candidate())
         except (OSError, ValueError, TypeError) as error:
             self._error = str(error)

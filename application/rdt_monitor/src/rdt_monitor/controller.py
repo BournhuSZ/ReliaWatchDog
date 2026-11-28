@@ -5,7 +5,7 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty
@@ -13,7 +13,8 @@ from time import monotonic
 from uuid import uuid4
 
 from rdt_monitor.camera import CameraFrame, CameraPreview, CameraStatus, InspectionStability, MarkerTrial
-from rdt_monitor.collection import atomic_bytes
+from rdt_monitor.collection import atomic_bytes, local_file
+from rdt_monitor.cycle_photos import CyclePhotos
 from rdt_monitor.domain import InspectionRecord, RunRecord, SyncResult, SyncState
 from rdt_monitor.failure_policy import FailureCounter, FailurePolicy
 from rdt_monitor.lifecycle import (
@@ -144,8 +145,10 @@ class MonitorController:
     def __init__(self, *, capacity: int = 128, stop_timeout: float = 3) -> None:
         self.lifecycle = RunLifecycle(capacity=capacity, stop_timeout=stop_timeout)
         self.run_record: RunRecord | None = None
+        self.run_output_folder: Path | None = None
         self.worker: LiveInspection | None = None
         self.retired_worker: LiveInspection | None = None
+        self.cycle_photos: CyclePhotos | None = None
         self.tickets: dict[int, CycleTicket] = {}
         self._events: dict[int, SyncResult] = {}
         self.defects = 0
@@ -176,6 +179,7 @@ class MonitorController:
         """Return whether a source, run or retired worker still owns resources."""
         return (
             (self.retired_worker is not None and not self.retired_worker.finished.is_set())
+            or (self.cycle_photos is not None and not self.cycle_photos.finished.is_set())
             or self.stopping_trial is not None
             or self.lifecycle.snapshot.state != RunState.STOPPED
             or (self.pipeline is not None and self.pipeline.alive)
@@ -191,17 +195,18 @@ class MonitorController:
         camera = self.camera.status if self.camera is not None else None
         trial = self.camera.trial if self.camera is not None else None
         result = trial.result if trial is not None else None
-        lost = result is not None and result.state == SyncState.LOST
         stopped = self.lifecycle.snapshot.state == RunState.STOPPED
         can_start = (
             camera is not None
             and camera.state == "Streaming"
             and self.camera.alive
-            and (trial is None or lost)
+            and trial is None
+            and stopped
             and not self.closing
             and self.stopping_trial is None
             and not self.disconnect_after_stop
             and (self.retired_worker is None or self.retired_worker.finished.is_set())
+            and (self.cycle_photos is None or self.cycle_photos.finished.is_set())
         )
         return MonitorSnapshot(
             self.lifecycle.snapshot,
@@ -238,6 +243,7 @@ class MonitorController:
         self.mode = "camera"
         self.disconnect_after_stop = False
         self.run_record = None
+        self.run_output_folder = None
         self.inspections.clear()
         self.last_frame = None
         self.camera.start()
@@ -274,6 +280,8 @@ class MonitorController:
         height: int,
         details: SpecimenDetails,
         selection: tuple[StoredRecipe, Path] | None,
+        *,
+        counting_only: bool = False,
     ) -> StoredRecipe:
         """Build a confirmed candidate while checking that its source recipe is unchanged.
 
@@ -284,9 +292,10 @@ class MonitorController:
             height (int): Frozen setup image height.
             details (SpecimenDetails): Actual specimen name/batch.
             selection (tuple[StoredRecipe, Path] | None): Recipe reviewed in setup.
+            counting_only (bool): Use the recipe's synchronization without its detector.
 
         Returns:
-            StoredRecipe: Specimen-specific candidate preserving the trained ROI and detector.
+            StoredRecipe: Specimen-specific setup with the detector for this run, if enabled.
 
         Raises:
             OSError: If the reviewed recipe cannot be reread.
@@ -297,7 +306,8 @@ class MonitorController:
         original, source = selection
         if load_recipe(source) != original:
             raise ValueError("Reusable recipe changed during setup; load it again")
-        return specimen_setup(original, specimen_id, recipe, details)
+        setup = specimen_setup(original, specimen_id, recipe, details)
+        return replace(setup, detector=None) if counting_only else setup
 
     def start_camera_run(
         self,
@@ -307,6 +317,7 @@ class MonitorController:
         *,
         worker_factory: Callable[..., LiveInspection] = LiveInspection,
         failure_policy: FailurePolicy | None = None,
+        save_cycle_photos: bool = False,
     ) -> RunRecord:
         """Commit the frozen setup before attaching exact-cycle capture to the camera.
 
@@ -316,6 +327,7 @@ class MonitorController:
             output_root (Path): Existing inspection-results root.
             worker_factory (Callable[..., LiveInspection]): Injectable live-worker constructor.
             failure_policy (FailurePolicy | None): Frozen failure response for the new run.
+            save_cycle_photos (bool): Save the full camera frame that completes each counted cycle.
 
         Returns:
             RunRecord: New immutable run identity after successful source attachment.
@@ -330,13 +342,19 @@ class MonitorController:
         if selection is not None and load_recipe(selection[1]) != selection[0]:
             raise ValueError("Reusable recipe changed during setup; load it again")
         run_id = uuid4().hex[:12]
+        if output_root.is_symlink() or output_root.resolve() != output_root.absolute():
+            raise ValueError("Results directory escapes the selected output root")
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_folder = local_file(output_root, f"run-{run_id}")
+        run_folder.mkdir()
         failure_policy = failure_policy or FailurePolicy()
         setup_path = save_run_setup(
-            output_root,
+            run_folder,
             run_id,
             setup,
             selection[1] if selection is not None else None,
             failure_policy=failure_policy,
+            save_cycle_photos=save_cycle_photos,
             capture_stability={
                 "seconds": InspectionStability.seconds,
                 "max_mean_change": InspectionStability.max_mean_change,
@@ -344,23 +362,34 @@ class MonitorController:
             if setup.detector is not None
             else None,
         )
+        photos = CyclePhotos(run_folder) if save_cycle_photos else None
         worker = None
         if selection is not None and setup.detector is not None:
             worker = worker_factory(
                 setup.detector,
                 selection[1],
-                output_root / f"run-{run_id}",
+                run_folder,
                 output_root=output_root,
                 setup_path=setup_path,
             )
-            worker.start()
+        worker_started = False
         try:
-            if worker is None:
-                self.camera.start_trial(setup.recipe)
-            else:
-                self.camera.start_trial(setup.recipe, capture=worker.capture, settling_region=setup.detector.region)
-        except RuntimeError:
+            if photos is not None:
+                photos.start()
             if worker is not None:
+                worker.start()
+                worker_started = True
+            photo_options = {"photo_capture": photos.capture} if photos is not None else {}
+            if worker is None:
+                self.camera.start_trial(setup.recipe, **photo_options)
+            else:
+                self.camera.start_trial(
+                    setup.recipe, capture=worker.capture, settling_region=setup.detector.region, **photo_options
+                )
+        except RuntimeError:
+            if photos is not None:
+                photos.stop()
+            if worker is not None and worker_started:
                 worker.stop(cancel=True)
                 if not worker.finished.is_set():
                     self.retired_worker = worker
@@ -378,9 +407,11 @@ class MonitorController:
             readiness=Readiness(),
             worker=worker,
         )
+        self.cycle_photos = photos
+        self.run_output_folder = run_folder
         self.failure_counter = FailureCounter(failure_policy)
         self.failure_trigger = ""
-        self._failure_record_root = output_root
+        self._failure_record_root = run_folder
         self._failure_stop_pending = False
         self._failure_results.clear()
         self._failure_next_cycle = 1
@@ -445,6 +476,51 @@ class MonitorController:
         self.lifecycle.request_stop(now)
         self.pipeline.stop()
         return True
+
+    def can_continue_camera(self, now: float) -> bool:
+        """Check the frozen trial, camera geometry, and prior inspection drain."""
+        camera = self.camera
+        frame = self.last_frame
+        run = self.lifecycle.snapshot
+        return (
+            camera is not None and camera.alive and camera.status.state == "Streaming"
+            and frame is not None and 0 <= now - frame.received_at <= 1
+            and run.state == RunState.DEGRADED and run.mode != RunMode.INSPECTION
+            and not run.pending and not self.closing and self.stopping_trial is None
+            and not self.disconnect_after_stop and not self._failure_stop_pending
+            and (not self.failure_counter.triggered or self.failure_counter.policy.action != "stop")
+            and (self.worker is None or not self.worker.failure)
+            and camera.trial is not None and camera.trial.can_recover(frame)
+        )
+
+    def continue_camera_run(self, now: float) -> bool:
+        """Resume the original run after a recoverable synchronization fault."""
+        if not self.can_continue_camera(now):
+            return False
+        if not self.camera.trial.recover(self.last_frame, self.lifecycle.snapshot.observed):
+            return False
+        self.lifecycle.recover_live_camera()
+        return True
+
+    @property
+    def can_pause_camera(self) -> bool:
+        """Return whether the current trial can pause or resume."""
+        camera = self.camera
+        if (
+            camera is None or not camera.alive or camera.status.state != "Streaming"
+            or self.stopping_trial is not None or self.closing or self.disconnect_after_stop
+            or self.lifecycle.snapshot.state not in {
+                RunState.READY, RunState.RUNNING, RunState.DEGRADED, RunState.RECOVERING
+            }
+        ):
+            return False
+        trial = camera.trial
+        result = trial.result if trial is not None else None
+        return trial is not None and (result is None or result.state != SyncState.LOST)
+
+    def set_camera_paused(self, paused: bool) -> bool:
+        """Pause or resume the active trial while the acquisition stays connected."""
+        return self.can_pause_camera and self.camera.trial.set_paused(paused)
 
     def stop_camera_run(self, now: float) -> bool:
         """Bar new observations and retain the callback barrier for asynchronous drain.
@@ -570,12 +646,22 @@ class MonitorController:
             return SourcePoll()
         observations = self._drain_observations(trial, draining=True)
         worker = self.worker
+        photos = self.cycle_photos
         if worker is not None and trial.stopped:
             worker.stop()
+        if photos is not None and trial.stopped:
+            photos.stop()
         inspections = self.poll_inspections()
-        quiescent = trial.stopped and trial.events.empty() and (worker is None or worker.finished.is_set())
+        quiescent = (
+            trial.stopped
+            and trial.events.empty()
+            and (worker is None or (worker.finished.is_set() and worker.results.empty()))
+            and (photos is None or photos.finished.is_set())
+        )
         stopped = self.finish_stop(now, source_quiescent=quiescent)
         if stopped is not None:
+            if photos is not None:
+                photos.stop()
             self.stopping_trial = None
             if self.disconnect_after_stop and self.camera is not None:
                 self.camera.stop()
@@ -656,8 +742,10 @@ class MonitorController:
             raise RuntimeError("Previous detector is still finishing after Stop; wait before starting a new run.")
         self.lifecycle.start(record, mode=mode, readiness=readiness)
         self.run_record = record
+        self.run_output_folder = None
         self.worker = worker
         self.retired_worker = None
+        self.cycle_photos = None
         self.tickets.clear()
         self._events.clear()
         self._failure_results.clear()

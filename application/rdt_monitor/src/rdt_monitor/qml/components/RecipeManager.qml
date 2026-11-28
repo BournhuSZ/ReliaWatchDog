@@ -8,6 +8,16 @@ Popup {
     required property var monitor
     readonly property var library: monitor.recipeLibrary
     property string loadError: ""
+
+    component MenuBackground: Rectangle {
+        required property ItemDelegate entry
+        required property int rowIndex
+        radius: 4
+        color: entry.down || entry.hovered ? popup.theme.colors.buttonPressed
+            : rowIndex % 2 === 1 ? popup.theme.colors.buttonHover : popup.theme.colors.raised
+        border.width: entry.highlighted || entry.visualFocus ? 2 : 0
+        border.color: entry.visualFocus ? popup.theme.focus : popup.theme.colors.accent
+    }
     modal: true
     focus: true
     padding: 16
@@ -69,13 +79,24 @@ Popup {
             Panel {
                 theme: popup.theme; title: "UUT families"; Layout.preferredWidth: 155; Layout.fillHeight: true
                 ListView {
+                    objectName: "recipeFamilyList"
                     anchors.fill: parent; clip: true; model: library.status.families
+                    spacing: 3
                     ScrollBar.vertical: ScrollBar {}
                     Label { anchors.centerIn: parent; visible: parent.count === 0; text: "No recipes found"; color: popup.theme.secondary; font.pixelSize: 12 }
                     delegate: ItemDelegate {
+                        id: familyRow
+                        required property int index
                         required property string modelData
+                        objectName: "recipeFamilyRow"
                         width: ListView.view.width; text: modelData; highlighted: library.status.family === modelData
-                        contentItem: Label { text: modelData; color: popup.theme.text; elide: Text.ElideRight }
+                        contentItem: Label {
+                            text: familyRow.text
+                            color: popup.theme.text
+                            font.bold: familyRow.highlighted
+                            elide: Text.ElideRight
+                        }
+                        background: MenuBackground { entry: familyRow; rowIndex: familyRow.index }
                         onClicked: library.selectFamily(modelData)
                         ToolTip.visible: hovered; ToolTip.text: modelData
                     }
@@ -84,27 +105,42 @@ Popup {
             Panel {
                 theme: popup.theme; title: "UUTs"; Layout.preferredWidth: 175; Layout.fillHeight: true
                 ListView {
-                    anchors.fill: parent; clip: true; model: library.status.uuts
+                    objectName: "recipeUutList"
+                    anchors.fill: parent; clip: true
+                    model: library.status.uuts
+                    spacing: 3
                     ScrollBar.vertical: ScrollBar {}
                     Label { anchors.centerIn: parent; visible: parent.count === 0; text: "Select a family"; color: popup.theme.secondary; font.pixelSize: 12 }
                     delegate: ItemDelegate {
+                        id: uutRow
+                        required property int index
                         required property string modelData
-                        width: ListView.view.width; text: modelData; highlighted: library.status.uut === modelData
-                        contentItem: Label { text: modelData; color: popup.theme.text; elide: Text.ElideRight }
+                        objectName: "recipeUutRow"
+                        width: ListView.view.width
+                        text: modelData
+                        highlighted: library.status.uut === modelData
+                        contentItem: Label { text: uutRow.text; color: popup.theme.text; font.bold: uutRow.highlighted; elide: Text.ElideRight }
+                        background: MenuBackground { entry: uutRow; rowIndex: uutRow.index }
                         onClicked: library.selectUut(modelData)
-                        ToolTip.visible: hovered; ToolTip.text: modelData
+                        ToolTip.visible: hovered; ToolTip.text: text
                     }
                 }
             }
             Panel {
                 theme: popup.theme; title: "Recipe revisions"; Layout.preferredWidth: 280; Layout.fillHeight: true
                 ListView {
+                    objectName: "recipeRevisionList"
                     anchors.fill: parent; clip: true; model: library.status.revisions
+                    spacing: 3
                     ScrollBar.vertical: ScrollBar {}
-                    Label { anchors.centerIn: parent; visible: parent.count === 0; text: "Select a UUT"; color: popup.theme.secondary; font.pixelSize: 12 }
+                    Label { anchors.centerIn: parent; visible: parent.count === 0; text: qsTr("No revisions"); color: popup.theme.secondary; font.pixelSize: 12 }
                     delegate: ItemDelegate {
+                        id: revisionRow
+                        required property int index
                         required property var modelData
+                        objectName: "recipeRevisionRow"
                         width: ListView.view.width
+                        text: modelData.recipe
                         contentItem: Column {
                             spacing: 4
                             Label { width: parent.width; text: modelData.recipe; color: popup.theme.text; font.bold: true; elide: Text.ElideRight }
@@ -112,6 +148,7 @@ Popup {
                             Label { width: parent.width; text: "Modified  " + modelData.modified; color: popup.theme.secondary; font.pixelSize: 11; elide: Text.ElideRight }
                         }
                         highlighted: library.status.selected === modelData.path
+                        background: MenuBackground { entry: revisionRow; rowIndex: revisionRow.index }
                         onClicked: library.selectRecipe(modelData.path)
                         ToolTip.visible: hovered; ToolTip.text: modelData.path + "\nFile created: " + modelData.created + "\nModified: " + modelData.modified + "\nModel trained: " + modelData.trained
                     }

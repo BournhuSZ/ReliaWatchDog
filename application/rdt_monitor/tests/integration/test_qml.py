@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import shiboken6
 from PySide6.QtCore import QObject, QSize, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtTest import QSignalSpy, QTest
@@ -30,6 +31,7 @@ from rdt_monitor.presentation import EventLogModel, FrameProvider, MonitorViewMo
 from rdt_monitor.qml_app import create_engine
 from rdt_monitor.recipes import RecipeDetector, SpecimenDetails, StoredRecipe
 from rdt_monitor.replay import Region, ReplayPipeline, fixture_recipe
+from rdt_monitor.result_timeline import ResultTimeline
 
 
 @pytest.fixture(scope="module")
@@ -112,11 +114,12 @@ def test_qml_loads_packaged_components_and_displays_exact_fixture(application, t
         image = root.findChild(QQuickItem, "cameraImage")
         assert image is not None
         assert image.width() >= 320 and image.height() >= 180
-        preview_bottom = image.mapToItem(None, 0, image.height()).y()
+        verdict = root.findChild(QQuickItem, "latestInspection")
+        verdict_bottom = verdict.mapToItem(None, 0, verdict.height()).y()
         for name in ("startInspectionButton", "stopMonitoringButton"):
             control = root.findChild(QQuickItem, name)
-            # Run controls stay on screen beside the preview, outside result scrolling.
-            assert control.mapToItem(None, 0, control.height()).y() <= preview_bottom + 12
+            assert control.mapToItem(None, 0, 0).y() >= verdict_bottom
+            assert control.mapToItem(None, 0, control.height()).y() <= root.height()
         for name in ("offlineButton", "resultsButton", "settingsButton"):
             assert root.findChild(QQuickItem, name) is None
         assert image.property("source").toString() == monitor.previewSource
@@ -124,6 +127,7 @@ def test_qml_loads_packaged_components_and_displays_exact_fixture(application, t
         assert monitor.status["observed"] > 0
         assert monitor.status["inspected"] == 0
         assert "Synthetic" in monitor.status["sourceLabel"]
+        assert root.findChild(QQuickItem, "cameraPreviewTitle").property("text") == monitor.status["sourceLabel"]
         assert monitor.status["verdict"] == "Not inspected"
         capture = root.grabWindow()
         assert not capture.isNull()
@@ -189,7 +193,7 @@ def test_read_only_roi_uses_inspected_frame_and_preserves_evidence_validity(appl
         worker=worker,
     )
     observation = SyncResult(10, 1.0, SyncState.TRACKING, 1, True, True, "Cycle complete")
-    trial = SimpleNamespace(events=Queue(maxsize=4), result=None, stopped=True, recipe=fixture_recipe())
+    trial = SimpleNamespace(events=Queue(maxsize=4), result=None, stopped=True, paused=False, recipe=fixture_recipe())
     trial.events.put_nowait(observation)
     controller.mode = "camera"
     controller.camera = SimpleNamespace(
@@ -245,30 +249,87 @@ def test_camera_button_switches_command_and_retains_state_while_temporarily_disa
     monkeypatch.setattr(monitor.controller, "disconnect_camera", disconnect)
     engine = create_engine(monitor)
     root = engine.rootObjects()[0]
-    button = root.findChild(QQuickItem, "cameraConnectionButton")
-    root.findChild(QObject, "cameraSettings").open()
-    QTest.qWait(100)
+    preview_button = root.findChild(QQuickItem, "previewCameraConnectionButton")
+    settings_button = root.findChild(QQuickItem, "cameraConnectionButton")
     try:
         root.requestActivate()
         assert QTest.qWaitForWindowExposed(root)
-        assert button.property("text") == "Connect camera"
+        assert preview_button.property("text") == "Connect camera"
+        assert preview_button.property("glyph") == "camera"
 
-        def click():
+        def click(button):
             center = button.mapToItem(None, button.width() / 2, button.height() / 2).toPoint()
             QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, center)
             application.processEvents()
 
-        click()
+        click(preview_button)
         assert calls == [("connect", 0)]
-        assert button.property("text") == "Disconnect camera"
+        assert preview_button.property("text") == settings_button.property("text") == "Disconnect camera"
+        assert preview_button.property("glyph") == "cameraOff"
         monitor._setup_open = True
         monitor.poll()
-        assert not button.isEnabled() and button.property("text") == "Disconnect camera"
+        assert not preview_button.isEnabled() and not settings_button.isEnabled()
+        assert preview_button.property("text") == "Disconnect camera"
         monitor._setup_open = False
         monitor.poll()
-        click()
+        root.findChild(QObject, "cameraSettings").open()
+        QTest.qWait(100)
+        click(settings_button)
         assert calls == [("connect", 0), ("disconnect",)]
-        assert button.property("text") == "Connect camera"
+        assert preview_button.property("text") == settings_button.property("text") == "Connect camera"
+        assert preview_button.property("glyph") == "camera"
+    finally:
+        monitor.dispose()
+        root.close()
+        shiboken6.delete(engine)
+
+
+@pytest.mark.parametrize("size", [(960, 640), (1440, 900)])
+def test_camera_focus_enlarges_painted_preview_and_keeps_controls(application, size):
+    monitor = MonitorViewModel(start_timer=False)
+    monitor._preview = monitor.provider.publish("preview", np.zeros((480, 640, 3), dtype=np.uint8))
+    engine = create_engine(monitor)
+    root = engine.rootObjects()[0]
+    try:
+        root.resize(*size)
+        root.requestActivate()
+        assert QTest.qWaitForWindowExposed(root)
+        QTest.qWait(80)
+        image = root.findChild(QQuickItem, "cameraImage")
+        controls = root.findChild(QQuickItem, "inspectionRail")
+        setup = root.findChild(QQuickItem, "setupCards")
+        panels = root.findChild(QQuickItem, "runPanels")
+        panel_button = root.findChild(QQuickItem, "runPanelsButton")
+        focus_button = root.findChild(QQuickItem, "cameraFocusButton")
+
+        def click(button):
+            center = button.mapToItem(None, button.width() / 2, button.height() / 2).toPoint()
+            QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, center)
+            QTest.qWait(80)
+
+        initial_height = image.property("paintedHeight")
+        assert initial_height > 180
+        click(panel_button)
+        assert setup.isVisible() and not panels.isVisible()
+        collapsed_height = image.property("paintedHeight")
+        assert collapsed_height > initial_height + 70
+        monitor.events.append("While panels are hidden", "Background logging continues")
+        click(focus_button)
+        assert focus_button.isVisible() and controls.isVisible()
+        assert setup.isVisible() and not panel_button.isVisible()
+        assert not root.findChild(QQuickItem, "specimenToolbox").isVisible()
+        assert image.property("paintedHeight") > collapsed_height
+        assert image.property("paintedWidth") / image.property("paintedHeight") == pytest.approx(4 / 3)
+        for name in (
+            "runSummary", "monitoringIndicator", "runMessageBox", "startInspectionButton", "stopMonitoringButton"
+        ):
+            assert root.findChild(QQuickItem, name).isVisible()
+        click(focus_button)
+        assert setup.isVisible() and not panels.isVisible()
+        click(panel_button)
+        assert panels.isVisible()
+        assert image.property("paintedHeight") == pytest.approx(initial_height)
+        assert monitor.eventModel.rowCount() == 1
     finally:
         monitor.dispose()
         root.close()
@@ -281,19 +342,24 @@ def test_gui_lock_blocks_commands_shortcuts_and_close_but_keeps_preview_updates(
     monitor._light = light
     engine = create_engine(monitor)
     root = engine.rootObjects()[0]
-    lock = root.findChild(QQuickItem, "guiLockSwitch")
+    unlock = root.findChild(QQuickItem, "guiUnlockButton")
     try:
         root.resize(960, 640)
         root.requestActivate()
         assert QTest.qWaitForWindowExposed(root)
         monitor._status.update(canStart=True, canStop=True)
         monitor.statusChanged.emit()
-        center = lock.mapToItem(None, lock.width() / 2, lock.height() / 2).toPoint()
-        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, center)
-        assert root.property("operationsLocked") and lock.isEnabled()
-        assert lock.property("checked")
+        root.findChild(QObject, "settingsPopup").open()
+        QTest.qWait(100)
+        lock = root.findChild(QQuickItem, "settingsLockSwitch")
+        lock_center = lock.mapToItem(None, lock.width() / 2, lock.height() / 2).toPoint()
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, lock_center)
+        QTest.qWait(200)
+        assert root.property("operationsLocked") and unlock.isEnabled()
+        assert unlock.isVisible()
         for name in (
             "cameraConnectionButton",
+            "previewCameraConnectionButton",
             "cameraIndex",
             "specimenField",
             "loadRecipeButton",
@@ -329,9 +395,10 @@ def test_gui_lock_blocks_commands_shortcuts_and_close_but_keeps_preview_updates(
         assert image.property("source").toString() == monitor.previewSource
         monitor.events.append("While locked", "Background logging continues")
         assert monitor.eventModel.rowCount() > 0
-        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, center)
+        unlock_center = unlock.mapToItem(None, unlock.width() / 2, unlock.height() / 2).toPoint()
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, unlock_center)
         assert not root.property("operationsLocked")
-        assert not lock.property("checked")
+        assert not unlock.isVisible()
         assert root.findChild(QQuickItem, "specimenField").isEnabled()
         assert root.findChild(QQuickItem, "startInspectionButton").isEnabled()
         assert root.findChild(QQuickItem, "stopMonitoringButton").isEnabled()
@@ -360,13 +427,14 @@ def test_station_header_clock_user_settings_and_lock(application, monkeypatch):
         root.resize(960, 640)
         root.requestActivate()
         assert QTest.qWaitForWindowExposed(root)
-        assert root.findChild(QQuickItem, "headerUser").property("text") == "Windows user · LAB\\operator"
-        assert root.findChild(QQuickItem, "headerRunStatus").property("text") == "Monitoring · Stopped"
+        assert root.findChild(QQuickItem, "monitoringIndicator").property("statusText") == "Stopped"
         root.findChild(QObject, "viewMenu").open()
         QTest.qWait(50)
         click("settingsMenuItem")
         popup = root.findChild(QObject, "settingsPopup")
         assert popup.property("visible")
+        user = root.findChild(QQuickItem, "settingsUser")
+        assert user.isVisible() and user.property("text") == "Windows user · LAB\\operator"
         click("settingsLightSwitch")
         assert monitor.lightMode != original_light
         click("settingsMapSwitch")
@@ -376,8 +444,8 @@ def test_station_header_clock_user_settings_and_lock(application, monkeypatch):
         assert root.property("operationsLocked") and not popup.property("visible")
         assert root.findChild(QQuickItem, "headerTimestamp") is None
         assert not root.findChild(QObject, "settingsAction").property("enabled")
-        assert root.findChild(QQuickItem, "guiLockSwitch").property("checked")
-        click("guiLockSwitch")
+        assert root.findChild(QQuickItem, "guiUnlockButton").isVisible()
+        click("guiUnlockButton")
         assert not root.property("operationsLocked")
     finally:
         root.setProperty("operationsLocked", False)
@@ -473,25 +541,216 @@ def test_review_commands_are_reachable_from_menus(application, monkeypatch, tmp_
         shiboken6.delete(engine)
 
 
+def test_timeline_previews_selected_evidence_and_keeps_it_during_updates(application, tmp_path):
+    output = tmp_path / "inspection results"
+    folder = output / "run-1" / "cycle-1"
+    folder.mkdir(parents=True)
+    evidence = folder / "result.json"
+    evidence.write_text("{}", encoding="utf-8")
+    image = QImage(80, 44, QImage.Format_RGB32)
+    image.fill(Qt.GlobalColor.green)
+    for name in ("roi.png", "map.png", "source.png"):
+        assert image.save(str(folder / name))
+    monitor = MonitorViewModel(start_timer=False, output_root=output)
+    monitor._status.update(runId="run-1", resultCycle=2, resultFrame=102)
+    monitor._roi = monitor.provider.publish("roi", np.zeros((44, 80, 3), dtype=np.uint8))
+    monitor._roi_raw = monitor.provider.publish("roiRaw", np.zeros((44, 80, 3), dtype=np.uint8))
+    result = dict(run="run-1", specimen="Specimen 1", score=0.25)
+    monitor.timeline.append(
+        dict(
+            result, cycle=1, frame=101, verdict="No defect detected",
+            evidence=str(evidence), family="Family A", uut="A",
+        )
+    )
+    monitor.timeline.rows[0]["time"] -= 3600
+    monitor.timeline.append(dict(result, cycle=2, verdict="Defect detected", evidence="", family="Family B", uut="B"))
+    engine = create_engine(monitor)
+    root = engine.rootObjects()[0]
+    try:
+        root.resize(960, 640)
+        root.requestActivate()
+        assert QTest.qWaitForWindowExposed(root)
+
+        def click(window, item):
+            point = item.mapToItem(None, item.width() / 2, item.height() / 2).toPoint()
+            QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point)
+            QTest.qWait(30)
+
+        roi = root.findChild(QQuickItem, "inspectionRoi")
+        previous = root.findChild(QQuickItem, "previousInspectionRoi")
+        following = root.findChild(QQuickItem, "nextInspectionRoi")
+        map_button = root.findChild(QQuickItem, "inspectionRoiMap")
+        assert not any(button.property("showLabel") for button in (previous, following, map_button))
+        assert roi.property("source").toString() == monitor.roiSource
+        click(root, previous)
+        assert roi.property("source").toString().startswith("image://frames/historicalRoi/")
+        assert root.findChild(QQuickItem, "inspectionRoiDetail").property("text") == "Frame 101"
+        click(root, map_button)
+        assert roi.property("source").toLocalFile() == (folder / "roi.png").as_posix()
+        click(root, following)
+        assert roi.property("source").toString() == monitor.roiSource
+        assert not following.isEnabled()
+
+        timeline = root.findChild(QObject, "resultsTimeline")
+        button = root.findChild(QQuickItem, "showResultsTimeline")
+        point = button.mapToItem(None, button.width() / 2, button.height() / 2).toPoint()
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, point)
+        assert QTest.qWaitForWindowExposed(timeline)
+        assert timeline.modality() == Qt.WindowModality.NonModal
+        assert timeline.transientParent() is None
+        timeline.setPosition(120, 80)
+        timeline.resize(780, 540)
+        QTest.qWait(100)
+        assert (timeline.x(), timeline.y(), timeline.width(), timeline.height()) == (120, 80, 780, 540)
+        assert (root.width(), root.height()) == (960, 640)
+        rows = timeline.findChild(QQuickItem, "timelineResultList")
+        preview = timeline.findChild(QQuickItem, "timelineEvidencePreview")
+        evidence_image = timeline.findChild(QQuickItem, "timelineEvidenceImage")
+        assert rows.mapToItem(None, rows.width(), 0).x() < preview.mapToItem(None, 0, 0).x()
+        assert preview.property("displayedImage") == ""
+        assert timeline.property("selectedSequence") == 2
+
+        content = rows.property("contentItem")
+        first_result = next(row for row in content.childItems() if row.objectName() == "timelineResult-1")
+        latest_result = next(row for row in content.childItems() if row.objectName() == "timelineResult-2")
+        assert latest_result.y() < first_result.y() and latest_result.height() < 50
+        click(timeline, first_result)
+        assert timeline.property("selectedSequence") == 1
+        assert evidence_image.property("source").toLocalFile() == (folder / "roi.png").as_posix()
+        assert evidence_image.property("paintedWidth") > 0
+        source_button = next(
+            child
+            for row in evidence_image.parentItem().parentItem().childItems()
+            for child in row.childItems()
+            if child.objectName() == "evidenceView-source"
+        )
+        click(timeline, source_button)
+        assert evidence_image.property("source").toLocalFile() == (folder / "source.png").as_posix()
+        monitor.timeline.append(
+            dict(result, cycle=3, verdict="Defect detected", evidence="", family="Family B", uut="C")
+        )
+        assert timeline.property("selectedSequence") == 1
+        assert evidence_image.property("source").toLocalFile() == (folder / "source.png").as_posix()
+        click(timeline, timeline.findChild(QQuickItem, "timelineFailuresOnly"))
+        assert timeline.property("selectedSequence") == 3
+        assert preview.property("displayedImage") == ""
+        click(timeline, timeline.findChild(QQuickItem, "timelineFailuresOnly"))
+
+        def select_filter(name, index):
+            control = timeline.findChild(QQuickItem, name)
+            control.setProperty("currentIndex", index)
+            control.activated.emit(index)
+
+        select_filter("timelineFamilyFilter", 2)  # Family B
+        assert rows.property("count") == 2
+        select_filter("timelineUutFilter", 1)  # UUT B
+        assert rows.property("count") == 1 and timeline.property("selectedSequence") == 2
+        select_filter("timelineFamilyFilter", 0)
+        select_filter("timelineTimeFilter", 1)  # Last hour
+        assert rows.property("count") == 2
+        select_filter("timelineTimeFilter", 2)  # Select range
+        end = datetime.fromtimestamp(monitor.timeline.rows[0]["time"] + 60).replace(second=0, microsecond=0)
+        timeline.findChild(QQuickItem, "timelineToTime").setProperty("timestampMs", end.timestamp() * 1000)
+        assert rows.property("count") == 1
+        root.setProperty("operationsLocked", True)
+        assert not timeline.findChild(QQuickItem, "timelineExport").isEnabled()
+        root.setProperty("operationsLocked", False)
+        QTest.keyClick(timeline, Qt.Key_Escape)
+        assert not timeline.isVisible() and root.isVisible()
+        timeline.open()
+        assert QTest.qWaitForWindowExposed(timeline)
+        assert (timeline.width(), timeline.height()) == (780, 540)
+        assert root.close() and not timeline.isVisible()
+    finally:
+        monitor.dispose()
+        root.close()
+        shiboken6.delete(engine)
+
+
+def test_timeline_cold_start_prompts_for_time_and_opens_saved_evidence(application, tmp_path):
+    previous = ResultTimeline(tmp_path)
+    folder = tmp_path / "older-run"
+    folder.mkdir()
+    evidence = folder / "result.json"
+    evidence.write_text("{}", encoding="utf-8")
+    image = QImage(80, 44, QImage.Format_RGB32)
+    image.fill(Qt.GlobalColor.green)
+    assert image.save(str(folder / "roi.png"))
+    previous.append(dict(run="older-run", cycle=1, verdict="Defect detected", evidence=str(evidence), score=0.9))
+    previous.append(dict(run="latest-run", cycle=1, verdict="Defect detected", evidence=str(evidence), score=0.8))
+    monitor = MonitorViewModel(start_timer=False, output_root=tmp_path)
+    engine = create_engine(monitor)
+    root = engine.rootObjects()[0]
+    try:
+        timeline = root.findChild(QObject, "resultsTimeline")
+        timeline.open()
+        assert QTest.qWaitForWindowExposed(timeline)
+        rows = timeline.findChild(QQuickItem, "timelineResultList")
+        hint = timeline.findChild(QQuickItem, "timelineEmptyMessage")
+        control = timeline.findChild(QQuickItem, "timelineTimeFilter")
+        assert control.property("currentIndex") == -1 and rows.property("count") == 0
+        assert hint.isVisible() and "Select a time range" in hint.property("text")
+        control.setProperty("currentIndex", 1)
+        control.activated.emit(control.property("currentIndex"))
+        assert rows.property("count") == 2
+        timeline.close()
+        timeline.open()
+        assert QTest.qWaitForWindowExposed(timeline)
+        assert control.property("currentIndex") == timeline.property("lastRunIndex")
+        assert rows.property("count") == 1
+        assert monitor.timeline.historyStatus["rows"][0]["run"] == "latest-run"
+        preview = timeline.findChild(QQuickItem, "timelineEvidenceImage")
+        assert preview.property("source").toLocalFile() == (folder / "roi.png").as_posix()
+        assert not monitor.events._rows and not monitor.results._rows
+    finally:
+        monitor.dispose()
+        root.close()
+        shiboken6.delete(engine)
+
+
 def test_summary_distinguishes_valid_failures_from_alarm_and_excludes_incomplete_cycles(application):
     controller = MonitorController()
     record = RunRecord("summary-run", "specimen", "recipe", "injected", datetime.now(UTC))
     controller.start(record, mode=RunMode.EXPERIMENTAL_INSPECTION, readiness=Readiness())
-    tickets = [controller.lifecycle.observe_cycle(i, i, float(i)) for i in range(1, 6)]
+    tickets = [controller.lifecycle.observe_cycle(i, i, float(i)) for i in range(1, 7)]
     controller.lifecycle.settle(tickets[1], InspectionOutcome.NEEDS_REVIEW, evidence_saved=True)
     controller.lifecycle.settle(tickets[0], InspectionOutcome.NO_DEFECT, evidence_saved=True)
     controller.lifecycle.settle(tickets[2], InspectionOutcome.DEFECT, evidence_saved=True)
     controller.lifecycle.settle(tickets[3], InspectionOutcome.DEFECT, evidence_saved=False)
     monitor = MonitorViewModel(controller, start_timer=False)
+    engine = create_engine(monitor)
+    root = engine.rootObjects()[0]
     try:
         status = monitor.status
         assert (status["passed"], status["failed"], status["reviewed"], status["inspected"]) == (1, 1, 1, 3)
         assert status["yieldRate"] == pytest.approx(100 / 3)
-        assert (status["observed"], status["pending"], status["uninspected"], status["defects"]) == (5, 1, 1, 2)
+        assert (status["observed"], status["pending"], status["uninspected"], status["defects"]) == (6, 2, 1, 2)
+        assert status["summary"]["startMs"] == int(record.started_at.timestamp() * 1000)
+        assert status["summary"]["endMs"] >= status["summary"]["startMs"]
+        root.requestActivate()
+        assert QTest.qWaitForWindowExposed(root)
+        reset = root.findChild(QQuickItem, "resetRunSummary")
+        assert reset.isEnabled()
+        assert reset.property("glyph") == "restart" and not reset.property("showLabel")
+        snapshot = controller.lifecycle.snapshot
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, reset.mapToItem(None, reset.width() / 2, 11).toPoint())
+        assert controller.lifecycle.snapshot == snapshot
+        cleared = monitor.status["summary"]
+        assert cleared["reset"] and cleared["endMs"] is None
+        assert cleared["startMs"] >= status["summary"]["endMs"]
+        assert (cleared["passed"], cleared["failed"], cleared["reviewed"]) == (0, 0, 0)
+        assert not reset.isEnabled()
+        controller.lifecycle.settle(tickets[4], InspectionOutcome.NO_DEFECT, evidence_saved=True)
+        monitor._refresh()
+        updated = monitor.status["summary"]
+        assert (updated["passed"], updated["failed"], updated["reviewed"]) == (1, 0, 0)
+        assert updated["startMs"] == cleared["startMs"] <= updated["endMs"]
+        assert reset.isEnabled()
         controller.lifecycle.request_stop(10)
         assert controller.lifecycle.finish_stop(14, source_quiescent=True)
         monitor._refresh()
-        assert monitor.status["yieldRate"] == pytest.approx(100 / 3)
+        assert monitor.status["yieldRate"] == 50.0
+        assert monitor.status["summary"] == updated
         assert monitor.status["uninspected"] == 2
         controller.start(
             RunRecord("summary-next", "next", "recipe", "injected", datetime.now(UTC)),
@@ -500,14 +759,18 @@ def test_summary_distinguishes_valid_failures_from_alarm_and_excludes_incomplete
         )
         monitor._refresh()
         assert monitor.status["yieldRate"] is None
+        assert not monitor.status["summary"]["reset"]
+        assert monitor.status["summary"]["endMs"] is None
         assert (monitor.status["passed"], monitor.status["failed"], monitor.status["reviewed"]) == (0, 0, 0)
     finally:
         monitor.dispose()
+        root.close()
+        shiboken6.delete(engine)
 
 
 @pytest.mark.parametrize("light", [False, True])
-@pytest.mark.parametrize("size", [(960, 640), (1280, 800), (1440, 900)])
-def test_setup_card_alignment_and_summary_geometry(application, light, size):
+@pytest.mark.parametrize("size", [(960, 640), (1240, 740), (1320, 900), (1605, 1000)])
+def test_reference_layout_and_summary_geometry(application, light, size):
     monitor = MonitorViewModel(start_timer=False)
     monitor._light = light
     engine = create_engine(monitor)
@@ -519,68 +782,252 @@ def test_setup_card_alignment_and_summary_geometry(application, light, size):
         root.requestActivate()
         assert QTest.qWaitForWindowExposed(root)
         QTest.qWait(80)
+        setup = root.findChild(QQuickItem, "setupCards")
         specimen = root.findChild(QQuickItem, "specimenToolbox")
-        assert specimen.height() == 104
+        session = root.findChild(QQuickItem, "sessionPanel")
+        brand = root.findChild(QQuickItem, "brandingArea")
+        assert brand.isVisible()
+        assert brand.x() + brand.width() < specimen.x()
+        assert specimen.y() <= brand.y() and brand.y() + brand.height() <= specimen.y() + specimen.height()
+        assert specimen.y() == session.y()
+        assert specimen.height() == session.height()
+        assert specimen.x() + specimen.width() < session.x()
+        assert session.x() + session.width() == session.parentItem().width()
+        rail = root.findChild(QQuickItem, "inspectionRail")
+        message_box = root.findChild(QQuickItem, "runMessageBox")
+        verdict = root.findChild(QQuickItem, "latestInspection")
+        assert message_box.parentItem() == verdict.parentItem() == rail
+        assert message_box.y() + message_box.height() < verdict.y()
+        assert message_box.width() == verdict.width() == rail.width()
+        for name in ("startInspectionButton", "stopMonitoringButton"):
+            control = root.findChild(QQuickItem, name)
+            point = control.mapToItem(rail, 0, 0)
+            assert control.property("showLabel")
+            assert control.width() > control.height() == 36
+            assert 0 <= point.x() and point.x() + control.width() <= rail.width()
+            assert verdict.y() + verdict.height() < point.y()
+            assert point.y() + control.height() <= rail.height()
+        message = root.findChild(QQuickItem, "synchronizationProgress")
+        assert message_box.isVisible() and message_box.property("color").alpha() == 255
+        assert message.mapToItem(message_box, 0, 0).x() > 0
+        assert message.property("text") == monitor.status["synchronization"]
+        cycles = root.findChild(QQuickItem, "observedCycleCount")
+        assert cycles.isVisible() and cycles.property("text") == "0"
+        badge = root.findChild(QQuickItem, "inspectionVerdictBadge")
+        verdict_region = root.findChild(QQuickItem, "inspectionVerdictRegion")
+        cycle_region = root.findChild(QQuickItem, "observedCycleRegion")
+        assert badge.isVisible() and badge.width() == badge.height()
+        assert cycle_region.parentItem() == verdict_region.parentItem() == badge
+        assert cycles.mapToItem(cycle_region, 0, 0).y() >= 0
+        assert cycle_region.y() >= verdict_region.height()
+        assert cycle_region.y() + cycle_region.height() == pytest.approx(badge.height())
         camera = root.findChild(QQuickItem, "cameraPanel")
+        assert setup.mapToItem(None, 0, setup.height()).y() < camera.mapToItem(None, 0, 0).y()
         header = root.findChild(QQuickItem, "cameraHeader")
         connect = root.findChild(QQuickItem, "cameraConnectionButton")
         index = root.findChild(QQuickItem, "cameraIndex")
-        assert header.height() == 28
+        preview_control = root.findChild(QQuickItem, "previewCameraConnectionButton")
+        channel = root.findChild(QQuickItem, "cameraChannelLabel")
+        badge = root.findChild(QQuickItem, "cameraPreviewBadge")
+        title = root.findChild(QQuickItem, "cameraPreviewTitle")
+        panel_button = root.findChild(QQuickItem, "runPanelsButton")
+        focus_button = root.findChild(QQuickItem, "cameraFocusButton")
+        assert preview_control.parentItem() == channel.parentItem()
+        status_group = badge.parentItem()
+        assert status_group.x() + status_group.width() / 2 == pytest.approx(header.width() / 2, abs=0.5)
+        assert status_group.x() + status_group.width() < channel.mapToItem(header, 0, 0).x()
+        assert header.height() == 30
+        for button in (preview_control, panel_button, focus_button):
+            assert button.width() == button.height() == 30
+        for item in (title, channel, badge, preview_control, panel_button, focus_button):
+            assert item.mapToItem(header, 0, item.height() / 2).y() == pytest.approx(header.height() / 2, abs=0.5)
         assert not connect.isVisible() and not index.isVisible()
-        assert root.findChild(QQuickItem, "cameraChannelLabel").property("text") == "Camera 0"
+        assert title.property("text") == "Camera preview"
+        assert channel.property("text") == "Camera 0"
         assert (
             header.mapToItem(camera, 0, header.height()).y()
             <= root.findChild(QQuickItem, "cameraImage").mapToItem(camera, 0, 0).y()
         )
         load = root.findChild(QQuickItem, "loadRecipeButton")
-        assert load.mapToItem(specimen, 0, 0).y() == 10
         entry = root.findChild(QQuickItem, "specimenField")
         recipe = root.findChild(QQuickItem, "recipeNameLabel")
-        assert entry.mapToItem(specimen, 0, 0).x() > recipe.mapToItem(specimen, 0, 0).x()
+        hint = root.findChild(QQuickItem, "recipeEmptyHint")
+        metadata = [
+            root.findChild(QQuickItem, name)
+            for name in ("recipePartLabel", "uutNameLabel", "articleNumberLabel", "recipeModelLabel")
+        ]
+        assert recipe.property("text") == "No recipe loaded"
+        assert hint.isVisible() and load.property("highlighted")
+        assert all(not label.isVisible() for label in metadata)
+        monitor._status.update(
+            recipeAvailable=True,
+            recipeName="Controller board · current lighting",
+            uutFamily="Controller boards",
+            uutName="Revision A",
+            articleNumber="097265187621",
+            recipeModel="Model: OpenVINO IR · Threshold 0.500",
+        )
+        monitor.statusChanged.emit()
+        QTest.qWait(50)
+        assert recipe.property("text") == "Controller board · current lighting"
+        assert not hint.isVisible() and not load.property("highlighted")
+        assert all(label.isVisible() for label in metadata)
+        assert recipe.mapToItem(specimen, recipe.width(), 0).x() < entry.mapToItem(specimen, 0, 0).x()
+        assert load.mapToItem(specimen, 0, load.height()).y() < entry.mapToItem(specimen, 0, 0).y()
+        assert entry.mapToItem(specimen, entry.width(), entry.height()).x() <= specimen.width()
+        assert entry.mapToItem(specimen, 0, entry.height()).y() <= specimen.height()
         assert entry.width() >= 140
-        assert root.findChild(QQuickItem, "monitoringIndicator").width() == 18
-        session = root.findChild(QQuickItem, "sessionPanel")
-        branding = root.findChild(QQuickItem, "brandingArea")
-        assert specimen.mapToItem(None, specimen.width(), 0).x() <= session.mapToItem(None, 0, 0).x()
-        if size[0] >= 1280:
-            assert branding.mapToItem(None, 0, 0).y() == specimen.mapToItem(None, 0, 0).y()
-        else:
-            assert branding.mapToItem(None, 0, branding.height()).y() < specimen.mapToItem(None, 0, 0).y()
-        lock = root.findChild(QQuickItem, "guiLockSwitch")
-        lock_position = lock.mapToItem(session, 0, 0)
-        assert lock_position.x() >= 0 and lock_position.x() + lock.width() <= session.width()
-        assert lock_position.y() >= 0 and lock_position.y() + lock.height() <= 40
+        for label in [recipe, *metadata]:
+            assert not label.property("truncated"), label.objectName()
+
+        lamp = root.findChild(QQuickItem, "monitoringIndicator")
+        housing = root.findChild(QQuickItem, "statusLampHousing")
+        assert housing.height() > housing.width()
+        inset = session.property("verticalInset")
+        assert lamp.mapToItem(session, 0, 0).y() == inset
+        assert lamp.height() == session.height() - 2 * inset
+        lamp_items = {
+            item.objectName(): item
+            for column in lamp.childItems()
+            for row in column.childItems()
+            for item in row.childItems()
+        }
+
+        def assert_lamp(active_tone, status, visible_label=None):
+            assert lamp.property("tone") == active_tone
+            assert lamp.property("statusText") == status
+            for tone, text in [("red", "Stopped"), ("amber", "Warning"), ("green", "Running"), ("blue", "Ready")]:
+                label = lamp_items[f"statusLampLabel-{tone}"]
+                lens = lamp_items[f"statusLampLens-{tone}"]
+                glow = lens.findChild(QQuickItem, f"statusLampGlow-{tone}")
+                active = tone == active_tone
+                assert label.property("text") == ((visible_label or status) if active else text)
+                assert not label.property("truncated")
+                assert label.property("font").bold() == active
+                assert (glow.opacity() > 0) == active
+                assert label.x() + label.width() < lens.x()
+                assert label.y() + label.height() / 2 == pytest.approx(lens.y() + lens.height() / 2, abs=0.5)
+
+        assert_lamp("red", "Stopped")
+        assert not root.findChild(QQuickItem, "guiUnlockButton").isVisible()
+        start = root.findChild(QQuickItem, "startInspectionButton")
+        assert start.property("glyph") == "play"
         event = root.findChild(QQuickItem, "eventPanel")
         summary = root.findChild(QQuickItem, "runSummary")
         roi = root.findChild(QQuickItem, "roiPanel")
-        assert event.mapToItem(None, event.width(), 0).x() <= summary.mapToItem(None, 0, 0).x()
-        assert summary.mapToItem(None, summary.width(), 0).x() <= roi.mapToItem(None, 0, 0).x()
-        for name in ("cameraChannelLabel", "loadRecipeButton", "runSummary", "yieldChart", "yieldRate"):
+        assert event.mapToItem(None, event.width(), 0).x() <= roi.mapToItem(None, 0, 0).x()
+        assert summary.mapToItem(setup, summary.width(), 0).x() < lamp.mapToItem(setup, 0, 0).x()
+        assert summary.mapToItem(setup, 0, 0).y() == lamp.mapToItem(setup, 0, 0).y()
+        assert summary.height() == lamp.height()
+        assert summary.width() >= (280 if size[0] == 960 else 300)
+        assert summary.mapToItem(setup, 0, summary.height()).y() <= setup.height()
+        assert setup.height() < 100
+        for name in ("cameraChannelLabel", "loadRecipeButton", "runSummary", "yieldChart", "resetRunSummary"):
             item = root.findChild(QQuickItem, name)
             point = item.mapToItem(None, 0, 0)
             assert 0 <= point.x() and point.x() + item.width() <= root.width()
             assert 0 <= point.y() and point.y() + item.height() <= root.height()
-            if name in ("yieldChart", "yieldRate"):
+            if name == "yieldChart":
                 summary = root.findChild(QQuickItem, "runSummary")
                 relative = item.mapToItem(summary, 0, 0)
-                assert relative.y() + item.height() <= summary.height() - 8
-        assert root.findChild(QQuickItem, "yieldRate").property("text") == "—"
+                assert relative.y() + item.height() <= summary.height() - summary.property("contentPadding")
+        assert "No completed inspections" in summary.property("chartDetails")
+        assert root.findChild(QQuickItem, "runSummaryEmpty").isVisible()
+        assert not root.findChild(QQuickItem, "yieldChart").isVisible()
         monitor.setSpecimenId("LONG-SPECIMEN-" + "X" * 100)
-        monitor._status.update(passed=7, failed=2, reviewed=1, inspected=10, yieldRate=70.0, defects=2)
+        monitor._status.update(
+            passed=7,
+            failed=2,
+            reviewed=1,
+            observed=13,
+            resultCycle=12,
+            resultFrame=8949,
+            inspected=10,
+            uninspected=2,
+            pending=1,
+            yieldRate=70.0,
+            summary=dict(
+                passed=7,
+                failed=2,
+                reviewed=1,
+                startMs=int(datetime(2026, 11, 28, 12, 0).timestamp() * 1000),
+                endMs=int(datetime(2026, 11, 28, 12, 10).timestamp() * 1000),
+                reset=False,
+            ),
+            defects=2,
+            runState="Running",
+            healthTone="accent",
+            synchronization="Waiting for stable position",
+            markerStableFrames=4,
+        )
         monitor.statusChanged.emit()
         QTest.qWait(50)
-        assert root.findChild(QQuickItem, "yieldRate").property("text") == "70.0%"
+        assert cycles.property("text") == "13"
+        assert root.findChild(QQuickItem, "inspectionFrameLabel").property("text") == "Frame 8949"
+        assert not roi.property("title")
+        roi_image = root.findChild(QQuickItem, "inspectionRoi")
+        assert roi_image.mapToItem(roi, 0, 0).x() <= 4
+        assert roi.height() - roi_image.height() <= 8
+        time_range = root.findChild(QQuickItem, "summaryDateRange")
+        assert time_range.property("text") == "28-Nov-2026, 12:00 ~ 28-Nov-2026, 12:10"
+        assert time_range.width() >= time_range.implicitWidth()
+        assert summary.property("chartDetails").splitlines() == [
+            "Pass 7 · Fail 2 · Review 1",
+            "Yield 70.0%",
+            "10 inspected · 1 pending · 2 uninspected",
+        ]
+        assert_lamp("green", "Running")
+        assert message.property("text") == "Waiting for stable position · 4 stable frames required per marker state"
         summary = root.findChild(QQuickItem, "runSummary")
         chart = root.findChild(QQuickItem, "yieldChart")
-        assert chart.mapToItem(summary, 0, chart.height()).y() <= summary.height() - 8
+        assert chart.isVisible()
+        assert not root.findChild(QQuickItem, "runSummaryEmpty").isVisible()
+        assert chart.mapToItem(summary, 0, chart.height()).y() <= summary.height() - summary.property("contentPadding")
+        rows = [item for item in chart.childItems() if item.objectName() == "yieldRow"]
+        assert len(rows) == 3
+        for row, fraction, percentage in zip(rows, (0.7, 0.2, 0.1), ("70.0%", "20.0%", "10.0%"), strict=True):
+            track = row.findChild(QQuickItem, "yieldTrack")
+            assert track.height() >= 9
+            segment = track.findChild(QQuickItem, "yieldSegment")
+            assert segment.width() == pytest.approx(track.width() * fraction)
+            assert row.findChild(QQuickItem, "yieldPercentage").property("text") == percentage
         alert = root.findChild(QQuickItem, "inspectionAlert")
         assert alert.isVisible()
+        assert "DEFECT ALARM: 2 (latched)" in alert.property("text")
+        assert message_box.property("color").name().upper() == monitor.themeColors["defectSurface"]
         assert (
             alert.mapToItem(None, 0, 0).x()
             >= root.findChild(QQuickItem, "cameraImage")
             .mapToItem(None, root.findChild(QQuickItem, "cameraImage").width(), 0)
             .x()
         )
+        monitor._status.update(healthTone="review")
+        monitor.statusChanged.emit()
+        assert_lamp("amber", "Running · warning", "Warning")
+        monitor._status.update(runState="Degraded", healthTone="review", showContinue=True)
+        monitor.statusChanged.emit()
+        assert start.property("text") == "Continue" and start.property("glyph") == "play"
+        assert_lamp("amber", "Degraded")
+        monitor._status.update(runState="Ready", healthTone="accent", showContinue=False)
+        monitor.statusChanged.emit()
+        assert_lamp("blue", "Ready")
+        monitor._status.update(runState="Stopped", healthTone="neutral", collectionActive=True)
+        monitor.statusChanged.emit()
+        assert_lamp("green", "Collecting")
+        monitor._status.update(cameraState="Fault")
+        monitor.statusChanged.emit()
+        assert_lamp("red", "Camera fault")
+        monitor._status.update(
+            defects=0,
+            cameraState="Streaming",
+            synchronizationLost=True,
+            synchronization="Observation timing gap",
+            synchronizationDetail="Frame 1 → 2 · Interval 900.000 ms · Limit 500 ms",
+            fault="Observation timing gap",
+        )
+        monitor.statusChanged.emit()
+        assert alert.property("text") == "Observation timing gap"
+        assert message.property("text") == monitor.status["synchronizationDetail"]
         assert not warnings
     finally:
         monitor.dispose()
@@ -604,6 +1051,7 @@ def test_recipe_header_uses_saved_metadata_without_replacing_actual_serial(appli
         monitor.setSpecimenId("ACTUAL-SERIAL")
         monitor.controller.loaded_recipe = (stored, tmp_path / "recipe.json")
         monitor._refresh()
+        assert monitor.status["recipeAvailable"]
         assert monitor.specimenId == "ACTUAL-SERIAL"
         if bound_model:
             assert monitor.status["uutName"] == "Reliability part"
@@ -646,6 +1094,20 @@ def test_log_tabs_separate_event_and_inspection_results(application):
         view = root.findChild(QQuickItem, "eventLog")
         tabs = root.findChild(QQuickItem, "logTabs")
         assert view.property("model") == monitor.eventModel
+        row = next(item for item in view.property("contentItem").childItems() if item.objectName() == "eventLogRow")
+        assert row.height() == 20
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, row.mapToItem(None, 12, 10).toPoint())
+        QTest.qWait(50)
+        details = root.findChild(QObject, "eventLogDetails")
+        assert details.property("visible")
+        assert details.property("description") == "Preview only"
+        copy_button = root.findChild(QQuickItem, "copyEventDetails")
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, copy_button.mapToItem(None, 10, 10).toPoint())
+        assert QApplication.clipboard().text() == details.property("description")
+        assert row.height() == 20
+        QTest.keyClick(root, Qt.Key_Escape)
+        QTest.qWait(50)
+        assert not details.property("visible")
         button = root.findChild(QQuickItem, "resultLogTab")
         QTest.mouseClick(
             root,
@@ -679,6 +1141,9 @@ def test_recipe_manager_loads_selected_file_and_preserves_serial(application, tm
     )
     path = tmp_path / "recipe.json"
     save_recipe(path, recipe)
+    save_recipe(tmp_path / "part-b.json", replace(recipe, specimen=SpecimenDetails("Part B", "", "Family A", "")))
+    save_recipe(tmp_path / "other-family.json", replace(recipe, specimen=SpecimenDetails("Part C", "", "Family B", "")))
+    save_recipe(tmp_path / "revision-z.json", replace(recipe, profile=RecipeProfile("a" * 32, "c" * 32, "Revision Z")))
     monitor = MonitorViewModel(start_timer=False)
     monitor.setSpecimenId("ACTUAL")
     engine = create_engine(monitor)
@@ -692,10 +1157,32 @@ def test_recipe_manager_loads_selected_file_and_preserves_serial(application, tm
         assert popup.property("visible")
         library = monitor.recipeLibrary
         library.setDirectory(str(tmp_path))
-        library.selectFamily("Family A")
-        library.selectUut("Part A · 001234567890")
-        library.selectRecipe(str(path.resolve()))
         QTest.qWait(50)
+        families = root.findChild(QQuickItem, "recipeFamilyList")
+        a, b = sorted(
+            (item for item in families.property("contentItem").childItems() if item.objectName() == "recipeFamilyRow"),
+            key=lambda item: item.property("text"),
+        )
+        assert a.property("background").property("color") != b.property("background").property("color")
+        assert library.status["family"] == "Family A" and library.status["uut"] == "Part A · 001234567890"
+        assert library.status["selected"] == str(path.resolve())
+        assert monitor.controller.loaded_recipe is None
+        uuts = root.findChild(QQuickItem, "recipeUutList")
+        assert uuts.property("count") == 2
+        revisions = root.findChild(QQuickItem, "recipeRevisionList")
+        assert revisions.property("count") == 2
+        assert not revisions.property("currentSection")
+        for view, row_name in ((uuts, "recipeUutRow"), (revisions, "recipeRevisionRow")):
+            first, second = [
+                row for row in view.property("contentItem").childItems() if row.objectName() == row_name
+            ]
+            assert first.property("background").property("color") != second.property("background").property("color")
+        for row, expected in ((b, "Family B"), (a, "Family A")):
+            point = row.mapToItem(None, row.width() / 2, row.height() / 2).toPoint()
+            QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, point)
+            QTest.qWait(50)
+            assert library.status["detail"]["family"] == expected
+        assert library.status["selected"] == str(path.resolve())
         button = root.findChild(QQuickItem, "loadSelectedRecipe")
         assert button.isEnabled()
         QTest.mouseClick(

@@ -3,22 +3,26 @@
 
 """Confirmed Qt Quick operation through real controller/inspection/evidence boundaries."""
 
+import csv
 import json
 from dataclasses import replace
 from queue import Empty, Queue
+from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtCore import Q_ARG, QMetaObject, QObject, QPoint, QSize, Qt
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import rdt_monitor.controller as coordination
+import rdt_monitor.cycle_photos as photo_storage
 import rdt_monitor.dialogs as native_dialogs
+import rdt_monitor.live as inspection_storage
 import rdt_monitor.presentation as presentation
 from rdt_monitor.camera import CameraFrame, CameraStatus, MarkerTrial, SynchronizationFault
 from rdt_monitor.controller import MonitorController
@@ -45,19 +49,77 @@ def test_camera_channel_is_local_preference_independent_of_recipe(application, t
 
     settings = QSettings(str(tmp_path / "preferences.ini"), QSettings.IniFormat)
     monkeypatch.setattr(presentation, "QSettings", lambda *args: settings)
+    settings.setValue("camera_channel", 3)
+    settings.setValue("camera_capture/3", [3, 30, 11])
     path = tmp_path / "recipe.json"
     save_recipe(path, StoredRecipe("test", fixture_recipe(), 640, 480))
     original = path.read_bytes()
     monitor = MonitorViewModel(start_timer=False)
-    monitor.selectCameraIndex(3)
+    assert monitor.status["cameraExposureMode"] == 2
+    assert monitor.status["cameraExposureTime"] == 9
+    monitor.setCameraCapture(3, 30, 1, 9)
     assert monitor.loadRecipe(str(path))
     assert monitor.status["cameraIndex"] == 3
     assert path.read_bytes() == original
     fresh = MonitorViewModel(start_timer=False)
     assert fresh.status["cameraIndex"] == 3
+    assert fresh.status["cameraResolution"] == 3
+    assert fresh.status["cameraFps"] == 30
+    assert fresh.status["cameraExposureMode"] == 1
+    assert fresh.status["cameraExposureTime"] == 9
+    fresh.selectCameraIndex(4)
+    assert fresh.status["cameraResolution"] == 0
+    assert fresh.status["cameraFps"] == 0
+    assert fresh.status["cameraExposureMode"] == 0
+    fresh.selectCameraIndex(3)
+    assert fresh.status["cameraExposureMode"] == 1
     assert fresh.controller.camera is None
     monitor.dispose()
     fresh.dispose()
+
+
+def test_camera_exposure_controls_apply_auto_and_remember_manual_time(application, tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+
+    settings = QSettings(str(tmp_path / "preferences.ini"), QSettings.IniFormat)
+    monkeypatch.setattr(presentation, "QSettings", lambda *args: settings)
+    monitor = MonitorViewModel(start_timer=False)
+    engine = create_engine(monitor)
+    window = engine.rootObjects()[0]
+    requests = []
+
+    def create_camera(index, **settings):
+        requests.append((index, settings["exposure"]))
+
+    def connect_camera(index, *, factory):
+        factory(index)
+        return False
+
+    monkeypatch.setattr(presentation, "create_camera", create_camera)
+    monkeypatch.setattr(presentation, "CameraPreview", lambda index, *, factory: factory(index))
+    monkeypatch.setattr(monitor.controller, "connect_camera", connect_camera)
+    try:
+        popup = window.findChild(QObject, "cameraSettings")
+        mode = window.findChild(QQuickItem, "cameraExposureMode")
+        time = window.findChild(QQuickItem, "cameraExposureTime")
+        assert QMetaObject.invokeMethod(popup, "open")
+        assert not time.isEnabled()
+        assert QMetaObject.invokeMethod(mode, "activated", Q_ARG(int, 2))
+        assert time.isEnabled()
+        assert QMetaObject.invokeMethod(time, "activated", Q_ARG(int, 10))
+        monitor.connectCamera(0)
+
+        assert QMetaObject.invokeMethod(mode, "activated", Q_ARG(int, 1))
+        assert not time.isEnabled()
+        monitor.connectCamera(0)
+        assert QMetaObject.invokeMethod(mode, "activated", Q_ARG(int, 2))
+        assert time.isEnabled()
+        assert time.property("currentIndex") == 10
+        monitor.connectCamera(0)
+        assert requests == [(0, -6), (0, "auto"), (0, -6)]
+    finally:
+        monitor.dispose()
+        window.hide()
 
 
 class Camera:
@@ -110,7 +172,9 @@ class Dialogs:
         self.camera, self.recipe = camera, recipe
         self.selection = None
         self.cancel = False
+        self.save_cycle_photos = False
         self.calls = 0
+        self.details = SpecimenDetails()
         self.during = lambda: None
 
     def apply_theme(self, light):
@@ -125,7 +189,9 @@ class Dialogs:
         if self.cancel:
             return None
         self.selection = selection
-        return SetupChoice(specimen_id, self.recipe, SpecimenDetails(), selection, 32, 24)
+        return SetupChoice(
+            specimen_id, self.recipe, self.details, selection, 32, 24, save_cycle_photos=self.save_cycle_photos
+        )
 
 
 @pytest.fixture
@@ -212,6 +278,7 @@ def test_latest_score_recovers_after_saturated_defect_without_restart(operation)
     vm = operation.monitor
     vm._failure_policy = FailurePolicy(10, "consecutive", "continue")
     bind_model(operation, [0.158, (1.0, 1.4), 0.178])
+    operation.dialogs.details = SpecimenDetails(name="Test UUT", family="Test family")
     vm.startInspection()
     for expected, verdict in [("0.158", "Normal"), ("1.000", "Defect"), ("0.178", "Normal")]:
         complete_cycle(operation)
@@ -225,6 +292,7 @@ def test_latest_score_recovers_after_saturated_defect_without_restart(operation)
             assert vm.status["scoreDetail"] == ""
     assert operation.controller.camera.alive
     assert vm.timeline.rows[-1]["score"] == pytest.approx(.178)
+    assert all(row["uut"] == "Test UUT" and row["family"] == "Test family" for row in vm.timeline.rows)
 
 
 @pytest.mark.parametrize("action", ["continue", "stop"])
@@ -233,7 +301,7 @@ def test_failure_response_records_trigger_and_drains_on_stop(operation, action):
     vm._failure_policy = FailurePolicy(2, "consecutive", action)
     bind_model(operation, [0.9, 0.9])
     vm.startInspection()
-    setup = next((operation.root / "results").glob("run-*-setup.json"))
+    setup = next((operation.root / "results").glob("run-*/run-*-setup.json"))
     assert json.loads(setup.read_text(encoding="utf-8"))["failure_policy"]["limit"] == 2
     complete_cycle(operation)
     wait_result(operation)
@@ -243,7 +311,7 @@ def test_failure_response_records_trigger_and_drains_on_stop(operation, action):
     assert operation.controller.failure_counter.triggered
     assert operation.camera.alive
     assert (operation.camera.trial is None) == (action == "stop")
-    trigger = next((operation.root / "results").glob("run-*-failure-policy.json"))
+    trigger = next((operation.root / "results").glob("run-*/run-*-failure-policy.json"))
     assert json.loads(trigger.read_text(encoding="utf-8"))["cycle"] == 2
 
 
@@ -266,7 +334,7 @@ def test_loading_recipe_preserves_serial_and_requires_confirmation(operation):
     record = operation.controller.run_record
     vm.startInspection()
     assert operation.dialogs.calls == 2 and operation.controller.run_record == record
-    saved = next((operation.root / "results").glob("run-*-setup.json"))
+    saved = next((operation.root / "results").glob("run-*/run-*-setup.json"))
     assert json.loads(saved.read_text())["setup"]["specimen_id"] == "A-002"
     assert not vm.status["canEditSpecimen"] and not vm.status["canLoadRecipe"]
     vm.setSpecimenId("changed-during-run")
@@ -300,25 +368,128 @@ def test_picker_cancellation_and_close_during_setup_preserve_session(operation):
     assert operation.controller.run_record is None
 
 
-def test_synchronization_fault_requires_confirmed_restart_with_new_run_identity(operation):
+def test_duplicate_time_diagnostic_reaches_one_gui_event(operation):
+    vm = operation.monitor
+    vm.loadRecipe(str(operation.selection))
+    vm.startInspection()
+    frame = operation.camera.send(255)
+    timing = "Camera timing: camera=0\nprevious=frame 1\ncurrent=frame 2"
+    with pytest.raises(SynchronizationFault):
+        operation.camera.trial.observe(replace(frame, frame_id=frame.frame_id + 1), timing_detail=lambda: timing)
+    vm.poll()
+    vm.poll()
+    faults = [row for row in vm.events._rows if row["message"] == "Synchronization lost"]
+    assert len(faults) == 1
+    assert "Interval 0.000 ms" in faults[0]["detail"]
+    assert faults[0]["detail"].endswith(timing)
+
+
+def test_synchronization_fault_continues_in_place_and_stop_start_creates_a_run(operation):
     vm = operation.monitor
     vm.loadRecipe(str(operation.selection))
     vm.startInspection()
     original = operation.controller.run_record
+    complete_cycle(operation)
+    vm.poll()
+    assert vm.status["observed"] == 1
     # A deterministic source gap faults synchronization without releasing the preview device.
     operation.camera.send(255)
     operation.camera.clock += 1
     with pytest.raises(SynchronizationFault):
         operation.camera.send(0)
     vm.poll()
-    assert vm.status["restart"] and vm.status["fault"] and operation.camera.alive
-    operation.dialogs.cancel = True
-    vm.startInspection()
+    assert vm.status["canContinue"] and vm.status["fault"] and operation.camera.alive
+    assert vm.status["synchronizationLost"]
+    assert "Interval 1050.000 ms · Limit 200 ms" in vm.status["synchronizationDetail"]
+    vm.poll()
+    faults = [row for row in vm.events._rows if row["message"] == "Synchronization lost"]
+    assert len(faults) == 1
+    assert faults[0]["runId"] == original.run_id
+    assert "timing gap" in faults[0]["detail"]
+    assert vm.status["synchronizationDetail"] in faults[0]["detail"]
+    started = next(row for row in vm.events._rows if row["message"] == "Monitoring started")
+    assert "Cycle timeout" in started["detail"]
+    calls = operation.dialogs.calls
+    folder = operation.controller.run_output_folder
+    vm.continueInspection()
+    assert operation.dialogs.calls == calls
     assert operation.controller.run_record == original
-    operation.dialogs.cancel = False
+    assert vm.status["observed"] == 1 and not vm.status["synchronizationLost"]
+    operation.camera.send(255)
+    vm.poll()
+    assert any(row["message"] == "Synchronization recovered" for row in vm.events._rows)
+    complete_cycle(operation)
+    vm.poll()
+    assert vm.status["observed"] == 2
+    assert operation.controller.run_output_folder == folder
+
+    vm.stopMonitoring()
     vm.startInspection()
+    assert operation.dialogs.calls == calls + 1
     assert operation.controller.run_record.run_id != original.run_id
-    assert vm.status["observed"] == 0 and not vm.status["fault"]
+    assert operation.controller.run_output_folder != folder
+    assert vm.status["observed"] == 0
+
+
+@pytest.mark.parametrize("save_photos", [True, False], ids=["photos", "inspection"])
+def test_continue_keeps_writes_and_cumulative_cycle_numbers_in_same_folder(operation, monkeypatch, save_photos):
+    vm, controller, camera = operation.monitor, operation.controller, operation.camera
+    if save_photos:
+        vm.loadRecipe(str(operation.selection))
+        operation.dialogs.save_cycle_photos = True
+    else:
+        bind_model(operation, [0.1, 0.9])
+    vm.startInspection()
+    original, folder = controller.run_record, controller.run_output_folder
+    entered, release = Event(), Event()
+    storage = photo_storage if save_photos else inspection_storage
+    write = storage.atomic_bytes
+
+    def hold_first_write(path, content):
+        if folder in path.parents and not entered.is_set():
+            entered.set()
+            if not release.wait(5):
+                raise OSError("Test did not release the evidence write")
+        write(path, content)
+
+    monkeypatch.setattr(storage, "atomic_bytes", hold_first_write)
+    try:
+        first = complete_cycle(operation)
+        assert entered.wait(5)
+        camera.clock += 1
+        with pytest.raises(SynchronizationFault):
+            camera.send(255)
+        vm.poll()
+        assert vm.status["showContinue"]
+        calls = operation.dialogs.calls
+        assert vm.status["canContinue"] is save_photos
+        vm.continueInspection()
+        assert vm.status["synchronizationLost"] is not save_photos
+        assert operation.dialogs.calls == calls and controller.run_record == original
+    finally:
+        release.set()
+
+    if not save_photos:
+        wait_result(operation)
+        assert vm.status["canContinue"]
+        vm.continueInspection()
+    assert controller.run_output_folder == folder
+    second = complete_cycle(operation)
+    if save_photos:
+        deadline = monotonic() + 5
+        while controller.cycle_photos.progress().saved < 2 and monotonic() < deadline:
+            QTest.qWait(5)
+        vm.poll()
+    else:
+        wait_result(operation)
+    assert operation.dialogs.calls == calls and vm.status["observed"] == 2
+    with (folder / "results-live.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["run"], row["cycle"], row["frame"]) for row in rows] == [
+        (original.run_id, "1", str(first.frame_id)),
+        (original.run_id, "2", str(second.frame_id)),
+    ]
+    assert all((folder / row["evidence"]).is_file() for row in rows)
 
 
 @pytest.mark.parametrize("failure", ["write", "source-change", "stale"])

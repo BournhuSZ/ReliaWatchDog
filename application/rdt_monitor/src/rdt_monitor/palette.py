@@ -44,6 +44,9 @@ _DARK = {
     "verdictSurface": "#09131C",
     "startMarker": "#3B82F6",
     "positionMarker": "#EAB308",
+    "checkpoint1": "#A855F7",
+    "checkpoint2": "#10B981",
+    "checkpoint3": "#EC4899",
     "inspectionRoi": "#22D3EE",
 }
 
@@ -88,6 +91,9 @@ _LIGHT = {
     "verdictSurface": "#FFFFFF",
     "startMarker": "#3B82F6",
     "positionMarker": "#EAB308",
+    "checkpoint1": "#A855F7",
+    "checkpoint2": "#10B981",
+    "checkpoint3": "#EC4899",
     "inspectionRoi": "#22D3EE",
 }
 

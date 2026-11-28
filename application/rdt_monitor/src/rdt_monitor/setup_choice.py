@@ -20,3 +20,5 @@ class SetupChoice:
     selection: tuple[StoredRecipe, Path] | None
     width: int
     height: int
+    counting_only: bool = False
+    save_cycle_photos: bool = False

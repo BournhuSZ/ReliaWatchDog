@@ -17,14 +17,39 @@ Popup {
     onClosed: { if (setup.status.open) setup.cancel() }
     background: Rectangle { color: popup.theme.background; border.color: popup.theme.border; radius: 8 }
     contentItem: ColumnLayout {
-        spacing: 8
+        spacing: 6
         RowLayout {
             Layout.fillWidth: true
             Label { text: setup.status.calibrating ? "LIVE TIMING CALIBRATION" : "FROZEN CAMERA SETUP / UNQUALIFIED"; color: popup.theme.heading; font.bold: true; font.pixelSize: 18 }
             Item { Layout.fillWidth: true }
             ActionButton { objectName: "cancelCameraSetup"; theme: popup.theme; text: "Cancel"; onClicked: setup.cancel() }
         }
-        Label { Layout.fillWidth: true; text: "Capture continues separately. Check both markers, the fixed cyan inspection crop and test cycles after remounting. Marker adjustment does not align the inspected surface."; wrapMode: Text.WordWrap; color: popup.theme.secondary; font.pixelSize: 12 }
+        RowLayout {
+            visible: popup.setup.status.values.specimenId !== "TRAINING-COLLECTION"
+            enabled: !popup.setup.status.calibrating
+            Layout.fillWidth: true
+
+            Label { text: qsTr("Run mode"); color: popup.theme.heading }
+            RadioButton {
+                objectName: "setupCountingOnly"
+                text: qsTr("Counting only")
+                checked: popup.setup.status.runMode === "count_only"
+                onClicked: popup.setup.setRunMode("count_only")
+            }
+            RadioButton {
+                objectName: "setupCountAndInspect"
+                visible: popup.setup.status.bound
+                text: qsTr("Count and inspect")
+                checked: popup.setup.status.runMode === "count_and_inspect"
+                onClicked: popup.setup.setRunMode("count_and_inspect")
+            }
+            RadioButton {
+                objectName: "setupCountAndSave"
+                text: qsTr("Counting and saving image")
+                checked: popup.setup.status.runMode === "count_and_save"
+                onClicked: popup.setup.setRunMode("count_and_save")
+            }
+        }
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -32,13 +57,62 @@ Popup {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 5
                     enabled: !setup.status.calibrating
-                    Rectangle { width: 8; height: 16; color: popup.theme.colors.startMarker }
-                    ActionButton { objectName: "setupSelectStart"; theme: popup.theme; attention: setup.status.regions[0].length !== 4; text: (setup.status.role === 0 ? "● " : "") + "Start marker"; onClicked: setup.selectRole(0) }
-                    Rectangle { width: 8; height: 16; color: popup.theme.colors.positionMarker }
-                    ActionButton { objectName: "setupSelectPosition"; theme: popup.theme; attention: setup.status.regions[1].length !== 4; text: (setup.status.role === 1 ? "● " : "") + "Position marker"; onClicked: setup.selectRole(1) }
-                    ActionButton { objectName: "setupClearRegion"; theme: popup.theme; text: "Clear"; onClicked: setup.clearRegion() }
+                    Repeater {
+                        model: popup.setup.status.markColors
+                        ActionButton {
+                            required property int index
+                            required property string modelData
+                            objectName: index === 0 ? "setupSelectStart"
+                                : index === 1 ? "setupSelectPosition" : "setupSelectMark" + (index + 1)
+                            theme: popup.theme
+                            text: index === 0 ? qsTr("Start") : index === 1 ? qsTr("Position") : qsTr("Mark %1").arg(index + 1)
+                            selectionColor: popup.theme.colors[modelData]
+                            highlighted: popup.setup.status.role === index
+                            attention: popup.setup.status.regions[index].length !== 4
+                            onClicked: popup.setup.selectRole(index)
+                        }
+                    }
+                    ActionButton {
+                        objectName: "setupAddMark"
+                        visible: popup.setup.status.values.specimenId !== "TRAINING-COLLECTION"
+                        enabled: popup.setup.status.canAddMark
+                        theme: popup.theme
+                        text: qsTr("Add mark")
+                        onClicked: popup.setup.addMark()
+                    }
+                    ActionButton {
+                        objectName: "setupFreezeMarkFrame"
+                        visible: popup.setup.status.role >= 2
+                        theme: popup.theme
+                        text: qsTr("Freeze frame")
+                        onClicked: popup.setup.freezeMarkFrame()
+                    }
+                    ComboBox {
+                        objectName: "setupMarkUse"
+                        visible: popup.setup.status.role >= 2
+                        model: [qsTr("Motion checkpoint"), qsTr("Check at return")]
+                        currentIndex: popup.setup.status.checkAtReturn ? 1 : 0
+                        Accessible.name: qsTr("Selected marker purpose")
+                        onActivated: (index) => popup.setup.setMarkReturnCheck(index === 1)
+                    }
+                    ActionButton {
+                        objectName: "setupRemoveMark"
+                        visible: popup.setup.status.role >= 2
+                        theme: popup.theme
+                        text: qsTr("Remove mark")
+                        onClicked: popup.setup.removeMark()
+                    }
+                    ActionButton {
+                        objectName: "setupClearRegion"
+                        visible: popup.setup.status.role < 2
+                        theme: popup.theme
+                        text: qsTr("Clear")
+                        onClicked: popup.setup.clearRegion()
+                    }
                 }
                 RegionCanvas {
                     enabled: !setup.status.calibrating
@@ -48,8 +122,9 @@ Popup {
                     theme: popup.theme
                     source: setup.status.imageSource
                     region: setup.status.region
-                    regionColor: popup.theme.colors[setup.status.role === 0 ? "startMarker" : "positionMarker"]
-                    regionLabel: setup.status.role === 0 ? "Start marker" : "Position marker"
+                    editable: popup.setup.status.canEditRegion
+                    regionColor: popup.theme.colors[popup.setup.status.markColors[popup.setup.status.role]]
+                    showRegionLabels: false
                     backgroundRegions: setup.status.backgroundRegions
                     onRegionSelected: function(role) { setup.selectRole(role) }
                     onRegionEdited: function(left, top, width, height) { setup.setRegion(left, top, width, height) }
@@ -100,7 +175,6 @@ Popup {
                             Label { Layout.fillWidth: true; text: setup.status.recipeFile; wrapMode: Text.WrapAnywhere; color: popup.theme.secondary; font.pixelSize: 12 }
                             ActionButton { objectName: "setupLoadRecipe"; theme: popup.theme; text: "Load recipe"; onClicked: setup.chooseRecipe() }
                             ActionButton { objectName: "setupRefreshReferences"; theme: popup.theme; text: "Use frozen marker appearance"; enabled: setup.status.values.recognition === "appearance"; onClicked: setup.refreshReferences() }
-                            Label { Layout.fillWidth: true; text: setup.status.bound ? "UNQUALIFIED INSPECTION · Check the cyan trained ROI. Model and inspection geometry require a new trained family recipe to change." : "COUNTING ONLY · No defect detector is selected."; wrapMode: Text.WordWrap; color: popup.theme.secondary; font.pixelSize: 12 }
                         }
                         ColumnLayout {
                             visible: popup.advanced
@@ -123,6 +197,7 @@ Popup {
                                             Layout.fillWidth: true
                                             Layout.minimumWidth: 0
                                             implicitWidth: 80
+                                            enabled: popup.setup.status.canEditRegion
                                             text: (Number(setup.status.coordinates[index]) * 100).toFixed(4)
                                             inputMethodHints: Qt.ImhFormattedNumbersOnly
                                             Accessible.name: "Selected marker " + modelData + " percent"
@@ -190,7 +265,7 @@ Popup {
         Label { Layout.fillWidth: true; visible: !!setup.status.error; text: setup.status.error; wrapMode: Text.WrapAnywhere; maximumLineCount: 2; elide: Text.ElideRight; color: popup.theme.colors.review }
         RowLayout {
             Layout.fillWidth: true
-            CheckBox { objectName: "confirmCameraSetup"; Layout.fillWidth: true; text: setup.status.values.specimenId === "TRAINING-COLLECTION" ? "Both markers and test cycles checked" : "Markers, inspection crop and test cycles checked"; checked: setup.status.confirmed; enabled: setup.status.canConfirm; onToggled: setup.setConfirmed(checked) }
+            CheckBox { objectName: "confirmCameraSetup"; Layout.fillWidth: true; text: popup.setup.status.inspect ? qsTr("Markers, inspection crop and test cycles checked") : qsTr("Markers and test cycles checked"); checked: setup.status.confirmed; enabled: setup.status.canConfirm; onToggled: setup.setConfirmed(checked) }
             ActionButton { objectName: "useCameraSetup"; theme: popup.theme; kind: "start"; text: setup.status.values.specimenId === "TRAINING-COLLECTION" ? "Confirm marker setup" : "Use for this run"; enabled: setup.status.canUse; onClicked: setup.accept() }
         }
     }

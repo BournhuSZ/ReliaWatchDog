@@ -17,15 +17,18 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, Signal, Slot
+from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, QTimer, Signal, Slot
 
 from rdt_monitor.collection import (
+    MAX_COLLECTION_SAMPLES,
+    MIN_COLLECTION_SAMPLES,
     CandidateCollection,
     CollectionDocument,
     CollectionSettings,
     load_document,
     local_file,
     metadata_digest,
+    save_document,
 )
 from rdt_monitor.detection import DetectionFailure, DetectionSettings, ImageImportWorker
 from rdt_monitor.domain import SyncState
@@ -71,6 +74,7 @@ class CollectionModel(QObject):
             uutBatch="",
             notes="",
         )
+        self._uut_family_edited = False
         self._source: Image | None = None
         self._region: Region | None = None
         self._marker_regions: list[Region | None] = [None, None]
@@ -98,6 +102,8 @@ class CollectionModel(QObject):
         self._last_manual_frame = self._last_published_frame = -1
         self._closing = False
         self._result_path: Path | None = None
+        self._training_result_ready = False
+        self._training_cancel_requested = False
         self._saved_recipe_path: Path | None = None
         self._status = {}
         self.process = QProcess(self)
@@ -105,6 +111,10 @@ class CollectionModel(QObject):
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.finished.connect(self._training_finished)
         self.process.errorOccurred.connect(self._training_error)
+        self._training_cleanup = QTimer(self)
+        self._training_cleanup.setSingleShot(True)
+        self._training_cleanup.setInterval(5000)
+        self._training_cleanup.timeout.connect(self._stop_completed_training_process)
         self.refresh()
 
     @property
@@ -114,8 +124,8 @@ class CollectionModel(QObject):
 
     @property
     def training(self) -> bool:
-        """Return whether the separate process still owns a training job."""
-        return self.process.state() != QProcess.ProcessState.NotRunning
+        """Return whether the training job still needs a result or a confirmed failure."""
+        return not self._training_result_ready and self.process.state() != QProcess.ProcessState.NotRunning
 
     @Property("QVariantMap", notify=changed)
     def status(self) -> dict[str, object]:
@@ -137,6 +147,7 @@ class CollectionModel(QObject):
         complete = self._document is not None and self._document.state in {"Awaiting confirmation", "Confirmed normal"}
         reviewed = complete and len(self._reviewed) == len(self._document.records) and self._review_worker is None
         manual = self._values["mode"] == "manual"
+        robot_ready = trial is not None and not lost and not trial.paused and controller.run_record is not None
         ready = (
             streaming
             and controller.worker is None
@@ -144,12 +155,14 @@ class CollectionModel(QObject):
             and not controller.disconnect_after_stop
             and (controller.retired_worker is None or controller.retired_worker.finished.is_set())
             and not controller.closing
-            and (True if manual else trial is not None and not lost and controller.run_record is not None)
+            and (manual or robot_ready)
         )
         target = self._values["target"]
         try:
             target_number = float(target)
-            valid_target = target_number.is_integer() and 20 <= target_number <= 30
+            valid_target = (
+                target_number.is_integer() and MIN_COLLECTION_SAMPLES <= target_number <= MAX_COLLECTION_SAMPLES
+            )
         except (ValueError, TypeError, OverflowError):
             valid_target = False
         blockers = []
@@ -162,8 +175,10 @@ class CollectionModel(QObject):
         if self._region is None:
             blockers.append("Draw a training ROI on the image")
         if not valid_target:
-            blockers.append("Set the target to 20–30 images")
-        if not manual and (trial is None or lost or controller.run_record is None):
+            blockers.append(f"Set the target to {MIN_COLLECTION_SAMPLES}–{MAX_COLLECTION_SAMPLES} images")
+        if not manual and trial is not None and trial.paused:
+            blockers.append("Resume marker synchronization for robot movement")
+        elif not manual and not robot_ready:
             if self._marker_regions[0] is None:
                 blockers.append("Draw the Start marker")
             if self._marker_regions[1] is None:
@@ -204,8 +219,10 @@ class CollectionModel(QObject):
             == (self._document.settings.width, self._document.settings.height)
         )
         recipe_setup = (
-            "Confirmed marker setup from this session"
+            "Confirmed marker setup"
             if commissioned_matches
+            else "Confirmed marker setup resolution does not match the collection"
+            if self._marker_setup is not None and self._document is not None
             else (
                 f"Loaded recipe: {base[1].name} · select its markers to use them"
                 if base_matches
@@ -268,7 +285,11 @@ class CollectionModel(QObject):
         if self._export is None:
             save_issues.append("Train or select a model")
         if not commissioned_matches:
-            save_issues.append("Confirm or select a matching marker setup")
+            save_issues.append(
+                "Marker setup resolution does not match the collection; confirm matching markers"
+                if self._marker_setup is not None and self._document is not None
+                else "Confirm or select a matching marker setup"
+            )
         if name_missing:
             save_issues.append("Enter an inspection recipe name")
         if article_invalid:
@@ -285,12 +306,15 @@ class CollectionModel(QObject):
             saveIssues=save_issues,
             saveReady=not save_issues,
             targetValid=valid_target,
+            targetMin=MIN_COLLECTION_SAMPLES,
+            targetMax=MAX_COLLECTION_SAMPLES,
             recipeNameMissing=name_missing,
             articleInvalid=article_invalid,
             thresholdInvalid=threshold_invalid,
             marginInvalid=margin_invalid,
             recipeSetup=recipe_setup,
             canSaveComplete=bool(self._export is not None and not busy and commissioned_matches),
+            matchingMarkers=commissioned_matches,
             markerRegions=[self._marker_rectangle(region) for region in self._marker_regions],
             markersReady=all(region is not None for region in self._marker_regions),
             markersConfirmed=self._markers_confirmed,
@@ -377,7 +401,13 @@ class CollectionModel(QObject):
             canStop=self.capture_active and not self._collection.finished.is_set(),
             canReview=bool(self._document and self._document.records and not busy),
             canConfirm=bool(reviewed and not busy),
-            canTrain=bool(reviewed and not busy and self._confirmed and str(self._values["python"]).strip()),
+            canTrain=bool(
+                reviewed
+                and not busy
+                and self.process.state() == QProcess.ProcessState.NotRunning
+                and self._confirmed
+                and str(self._values["python"]).strip()
+            ),
             canExport=self._export is not None and not busy,
             canLoadExport=self._document is not None and not busy,
             manifest=str(self._manifest or ""),
@@ -403,8 +433,27 @@ class CollectionModel(QObject):
 
     def record_marker_setup(self, setup: StoredRecipe) -> None:
         """Retain the explicitly confirmed marker snapshot for the final recipe."""
+        marker_setup = replace(setup, detector=None)
+        if self._manifest is not None and self._document is not None:
+            self._save_collection_markers(self._manifest, marker_setup)
         self._saved_recipe_path = None
-        self._marker_setup = replace(setup, detector=None)
+        self._apply_marker_setup(marker_setup)
+        self.refresh()
+
+    def _save_collection_markers(self, manifest: Path, setup: StoredRecipe) -> None:
+        document = load_document(manifest, expected_sha256=self._digest)
+        if (setup.image_width, setup.image_height) != (document.settings.width, document.settings.height):
+            raise ValueError("Marker setup image size does not match the training collection")
+        records = document.records
+        if document.schema_version == 1:
+            records = tuple(replace(record, region=document.settings.region) for record in records)
+        document = replace(document, records=records, marker_setup=setup, schema_version=3)
+        save_document(manifest.parent, document, filename=manifest.name)
+        self._digest = metadata_digest(manifest)
+        self._document = document
+
+    def _apply_marker_setup(self, setup: StoredRecipe) -> None:
+        self._marker_setup = setup
         self._marker_regions = [setup.recipe.marker, setup.recipe.position]
         self._markers_confirmed = True
         for key, value in (
@@ -413,8 +462,8 @@ class CollectionModel(QObject):
             ("uutArticle", setup.specimen.article_number),
             ("uutBatch", setup.specimen.batch),
         ):
-            self._values[key] = value
-        self.refresh()
+            if key != "uutFamily" or not self._uut_family_edited:
+                self._values[key] = value
 
     def commissioning_frame(self) -> CameraFrame | None:
         """Use the frozen image on which the operator drew the marker regions."""
@@ -475,6 +524,8 @@ class CollectionModel(QObject):
             return
         if self._values[name] != value:
             self._saved_recipe_path = None
+        if name == "uutFamily":
+            self._uut_family_edited = True
         self._values[name] = value
         self._confirmed = False
         self.refresh()
@@ -501,7 +552,12 @@ class CollectionModel(QObject):
         self.refresh()
         if not self._status["canConfigure"]:
             return
-        if self._values["mode"] == "auto":
+        if self._document is not None and self._source.shape[:2] != (
+            self._document.settings.height, self._document.settings.width
+        ):
+            self._fail("Marker setup image size does not match the training collection")
+            return
+        if self._values["mode"] == "auto" and self._document is None:
             self.owner.startTrainingSynchronization()
             trial = self.owner.controller.camera.trial if self.owner.controller.camera else None
             if trial is not None:
@@ -537,11 +593,14 @@ class CollectionModel(QObject):
             return
         self._source = self.owner.controller.last_frame.image.copy()
         self._document = self._manifest = self._export = None
+        self._uut_family_edited = False
         self._available_exports = []
         self._saved_recipe_path = None
         self._region = None
         trial = self.owner.controller.camera.trial
         if trial is not None and (trial.result is None or trial.result.state != SyncState.LOST):
+            if self._marker_setup is not None and self._marker_setup.recipe != trial.recipe:
+                self._marker_setup = None
             self._marker_regions = [trial.recipe.marker, trial.recipe.position]
             self._markers_confirmed = True
         else:
@@ -595,7 +654,7 @@ class CollectionModel(QObject):
         try:
             target = float(self._values["target"])
             if not target.is_integer():
-                raise ValueError("Collect 20-30 whole images")
+                raise ValueError(f"Collect {MIN_COLLECTION_SAMPLES}–{MAX_COLLECTION_SAMPLES} whole images")
             manual = self._values["mode"] == "manual"
             settings = CollectionSettings(
                 "" if manual or run.specimen_id == "TRAINING-COLLECTION" else run.specimen_id,
@@ -607,7 +666,10 @@ class CollectionModel(QObject):
                 int(target),
                 cycle_mode=self._values["mode"],
             )
-            writer = CandidateCollection(Path(str(self._values["folder"])), settings)
+            marker_setup = self._marker_setup if self._markers_confirmed else None
+            if not manual and marker_setup is not None and marker_setup.recipe != camera.trial.recipe:
+                marker_setup = None
+            writer = CandidateCollection(Path(str(self._values["folder"])), settings, marker_setup=marker_setup)
             self._progress = writer.document
             writer.start()
             self._collection = writer
@@ -665,8 +727,12 @@ class CollectionModel(QObject):
         if not self._status["canChoose"]:
             return
         self._document = self._manifest = self._export = None
+        self._uut_family_edited = False
         self._available_exports = []
         self._saved_recipe_path = None
+        self._marker_setup = None
+        self._markers_confirmed = False
+        self._marker_regions = [None, None]
         self._source = self._region = None
         self._coordinates = [0.0] * 4
         self._confirmed = False
@@ -685,6 +751,8 @@ class CollectionModel(QObject):
             self._values.update(
                 mode=document.settings.cycle_mode, target=document.settings.target, folder=str(path.parent.parent)
             )
+            if document.marker_setup is not None:
+                self._apply_marker_setup(document.marker_setup)
             self._index = 0
             self._state = f"Unqualified / {document.state}"
             self._error = document.reason
@@ -761,6 +829,8 @@ class CollectionModel(QObject):
             if metadata_digest(self._manifest) != self._digest:
                 raise ValueError("Collection metadata changed; reload and review it again")
             self._result_path = local_file(self._manifest.parent, f"result-{uuid4().hex}.json")
+            self._training_result_ready = False
+            self._training_cancel_requested = False
             environment = QProcessEnvironment.systemEnvironment()
             environment.insert(
                 "PYTHONPATH", str(Path(__file__).resolve().parents[1]) + os.pathsep + environment.value("PYTHONPATH")
@@ -797,6 +867,7 @@ class CollectionModel(QObject):
     def cancelTraining(self) -> None:
         """Cancel the separate child process without activating an export."""
         if self.training:
+            self._training_cancel_requested = True
             self._state = "Cancelling training / no live model change"
             self._training_phase = "Cancelling"
             self.process.kill()
@@ -805,6 +876,9 @@ class CollectionModel(QObject):
     def _read_output(self) -> None:
         output = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
         self._log = (self._log + output[-12000:])[-60000:]
+        if self._training_result_ready or self._training_cancel_requested:
+            self.refresh()
+            return
         for phase in (
             "Verifying reviewed images",
             "Preparing training data",
@@ -818,41 +892,86 @@ class CollectionModel(QObject):
         self.refresh()
 
     def _training_error(self, error: QProcess.ProcessError) -> None:
+        if self._training_result_ready:
+            return
         self._state = "Unknown / training unavailable"
         self._training_phase = "Training unavailable"
         self._confirmed = False
         self._fail(f"Training process unavailable: {self.process.errorString()}")
 
     def _training_finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        self._training_cleanup.stop()
         self._read_output()
+        if self._training_result_ready:
+            return
         self._confirmed = False
-        self._state = "Unknown / training failed or cancelled; no model activated"
-        self._training_phase = "Training failed or cancelled"
         try:
-            if code != 0 or status != QProcess.ExitStatus.NormalExit or self._result_path is None:
+            if self._training_cancel_requested:
                 raise ValueError("Training failed or was cancelled; inspect the log")
-            with self._result_path.open("rb") as stream:
-                raw = json.loads(stream.read(8193))
-            if (
-                not isinstance(raw, dict)
-                or set(raw) != {"model", "qualified"}
-                or raw["qualified"] is not False
-                or not isinstance(raw["model"], str)
-            ):
-                raise ValueError("Training result metadata is invalid")
-            self._select_export((self._manifest.parent / raw["model"]).resolve())
-            self._available_exports = self._find_collection_exports()
-            self._state = "Unqualified export ready / defect accuracy not validated"
-            self._training_phase = "Export ready · unqualified"
-            self._error = ""
-        except (OSError, ValueError, TypeError, UnicodeError) as error:
-            self._error = str(error)
+            self._accept_training_result()
+            return
+        except (OSError, ValueError, TypeError, UnicodeError, RuntimeError) as error:
+            self._state = "Unknown / training failed or cancelled; no model activated"
+            self._training_phase = "Training failed or cancelled"
+            self._error = (
+                "Training failed or was cancelled; inspect the log"
+                if code != 0 or status != QProcess.ExitStatus.NormalExit
+                else str(error)
+            )
+        self._refresh_training_digest()
+        self.refresh()
+
+    def _accept_training_result(self) -> None:
+        if self._result_path is None or self._manifest is None:
+            raise ValueError("Training result was not recorded")
+        root = self._manifest.parent.resolve()
+        result_path = local_file(root, self._result_path.name)
+        with result_path.open("rb") as stream:
+            content = stream.read(8193)
+        if len(content) > 8192:
+            raise ValueError("Training result metadata is too large")
+        raw = json.loads(content)
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != {"model", "qualified"}
+            or raw["qualified"] is not False
+            or not isinstance(raw["model"], str)
+            or Path(raw["model"]).is_absolute()
+        ):
+            raise ValueError("Training result metadata is invalid")
+        self._select_export((root / raw["model"]).resolve())
+        self._training_result_ready = True
+        self._confirmed = False
+        self._available_exports = self._find_collection_exports()
+        self._state = "Unqualified export ready / defect accuracy not validated"
+        self._training_phase = "Export ready · unqualified"
+        self._error = ""
+        self._refresh_training_digest()
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self._training_cleanup.start()
+        self.refresh()
+
+    def _poll_training_result(self) -> None:
+        if not self.training or self._training_cancel_requested or self._result_path is None:
+            return
+        try:
+            if self._result_path.is_file():
+                self._accept_training_result()
+        except (OSError, ValueError, TypeError, UnicodeError, RuntimeError):
+            # A valid atomic result can be picked up on the next poll. The exit
+            # handler reports any invalid or missing result when the child ends.
+            return
+
+    def _stop_completed_training_process(self) -> None:
+        if self._training_result_ready and self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.kill()
+
+    def _refresh_training_digest(self) -> None:
         if self._manifest is not None:
             try:
                 self._digest = metadata_digest(self._manifest)
             except (OSError, ValueError):
                 self._digest = ""
-        self.refresh()
 
     def _find_collection_exports(self) -> list[dict[str, str]]:
         """Find completed unqualified result records without loading or running a model."""
@@ -893,7 +1012,7 @@ class CollectionModel(QObject):
             or not model.is_relative_to(self._manifest.parent.resolve())
         ):
             raise ValueError("Select a model from a training job inside this collection")
-        DetectionSettings(model, self._document.settings.region, float(self._values["threshold"]))
+        DetectionSettings(model, self._document.settings.region, 0.5)
         if model.suffix.lower() != ".xml":
             raise ValueError("Select an OpenVINO XML export with matching BIN")
         self._export = model
@@ -1107,6 +1226,7 @@ class CollectionModel(QObject):
 
     def poll(self) -> None:
         """Advance bounded writer/review state without dequeuing camera events or blocking."""
+        self._poll_training_result()
         if self._collection is not None:
             controller = self.owner.controller
             camera, run = controller.camera, controller.run_record
@@ -1182,4 +1302,6 @@ class CollectionModel(QObject):
         """Stop callbacks/jobs before the engine is destroyed."""
         self.request_close()
         self.cancelTraining()
+        self._training_cleanup.stop()
+        self._stop_completed_training_process()
         self.provider.clear()

@@ -1,8 +1,10 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import count
 from pathlib import Path
 from threading import Event, Thread, current_thread
+from unittest.mock import Mock, call
 
 import cv2
 import numpy as np
@@ -11,6 +13,61 @@ import pytest
 from rdt_monitor.camera import CameraFrame, CameraPreview, InspectionStability, MarkerTrial, create_camera
 from rdt_monitor.domain import SyncConfig, SyncState
 from rdt_monitor.replay import MarkerAppearance, Region, ReplayRecipe
+
+
+def test_requested_capture_settings_apply_before_first_frame(monkeypatch):
+    capture = Mock()
+    capture.isOpened.return_value = True
+    capture.getBackendName.return_value = "MSMF"
+    capture.set.return_value = True
+    capture.get.return_value = 29.97
+    capture.read.return_value = True, np.zeros((480, 640, 3), dtype=np.uint8)
+    open_capture = Mock(return_value=capture)
+    monkeypatch.setattr(cv2, "VideoCapture", open_capture)
+
+    camera = create_camera(3, resolution=(640, 480), fps=30, exposure=-7)
+    assert camera.open()
+    open_capture.assert_called_once_with(3, cv2.CAP_MSMF)
+    setting_calls = [item for item in capture.mock_calls if item[0] in {"set", "read"}]
+    assert setting_calls == [
+        call.set(cv2.CAP_PROP_FRAME_WIDTH, 640),
+        call.set(cv2.CAP_PROP_FRAME_HEIGHT, 480),
+        call.set(cv2.CAP_PROP_FPS, 30),
+        call.set(cv2.CAP_PROP_EXPOSURE, -7),
+        call.read(),
+    ]
+    camera.close()
+    capture.release.assert_called_once()
+
+
+def test_camera_rejects_mismatched_resolution_and_releases_backends(monkeypatch):
+    capture = Mock()
+    capture.isOpened.return_value = True
+    capture.read.return_value = True, np.zeros((480, 640, 3), dtype=np.uint8)
+    monkeypatch.setattr(cv2, "VideoCapture", Mock(return_value=capture))
+
+    camera = create_camera(3, resolution=(1920, 1080))
+    with pytest.raises(OSError, match="640 x 480 instead of 1920 x 1080"):
+        camera.open()
+    assert capture.release.call_count == 3
+
+
+def test_directshow_1080p30_requests_mjpeg_after_the_frame_rate(monkeypatch):
+    capture = Mock()
+    capture.isOpened.return_value = True
+    capture.getBackendName.return_value = "DSHOW"
+    capture.set.return_value = True
+    capture.get.return_value = 30
+    capture.read.return_value = True, np.zeros((1080, 1920, 3), dtype=np.uint8)
+    monkeypatch.setattr(cv2, "VideoCapture", Mock(return_value=capture))
+
+    camera = create_camera(1, resolution=(1920, 1080), fps=30)
+    assert camera.open()
+    assert capture.set.call_args_list[-2:] == [
+        call(cv2.CAP_PROP_FPS, 30),
+        call(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
+    ]
+    camera.close()
 
 
 def test_inspection_stability_rejects_slow_drift_and_resets_after_absence():
@@ -191,8 +248,9 @@ def test_capture_is_worker_owned_and_preview_is_bounded():
     assert camera.closed.is_set()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "ambiguous", "geometry", "recognition", "backlog"])
-def test_synchronization_failure_preserves_capture_and_requires_explicit_restart(failure):
+@pytest.mark.parametrize("failure", ["timeout", "ambiguous", "geometry", "recognition", "backlog", "duplicate_time"])
+def test_synchronization_failure_preserves_capture_and_requires_explicit_restart(failure, monkeypatch, caplog):
+    monkeypatch.setattr("rdt_monitor.camera.perf_counter_ns", count(0, 100).__next__)
     now = [10.0]
     begin = Event()
     settled = Event()
@@ -203,6 +261,8 @@ def test_synchronization_failure_preserves_capture_and_requires_explicit_restart
             assert current_thread() is self.owner
             self.reads += 1
             now[0] = 10 + self.reads / 10
+            if failure == "duplicate_time" and self.reads == 4:
+                now[0] = 10.3
             if self.reads == 2:
                 self.entered_read.set()
                 assert begin.wait(5)
@@ -241,6 +301,16 @@ def test_synchronization_failure_preserves_capture_and_requires_explicit_restart
         assert worker.alive and not camera.closed.is_set()
         assert worker.trial is failed_session
         assert failed_session.result.state == SyncState.LOST
+        timings = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Camera timing:")]
+        if failure == "duplicate_time":
+            assert len(timings) == 1
+            assert failed_session.result.camera_timing == timings[0]
+            assert "frame_id=2, received_at=10.3" in timings[0]
+            assert "frame_id=3, received_at=10.3" in timings[0]
+            assert timings[0].count("read_ns=100, observe_ns=100") == 2
+            assert "monotonic_delta_s=0.0 read_completion_delta_ns=400" in timings[0]
+        else:
+            assert not timings
         assert not failed_session.result.inspection_ready
         assert worker.frames.get_nowait().frame_id >= 48
         assert failed_session.result.observed_cycles == (129 if failure == "backlog" else int(failure == "timeout"))

@@ -40,20 +40,24 @@ Review the suggested values, save/update the recipe, and verify further physical
 cycles. These are initial estimates from the demonstration, not automatic
 qualification of synchronization coverage. Stop monitoring before calibrating.
 
-Use **Timeline** beside the log tabs to review the latest 500 settled results in
-the current application session. The chart uses result-recording time, displayed
-in the local time zone. Click the chart to locate a result, select **Failures
-only** to filter defects, and use **Evidence** to open the corresponding folder.
-Pass, review, failure and uninspected records retain distinct colors.
+Use **Timeline** beside the log tabs to review saved results across application
+sessions, with the newest results at the top of the list. The window defaults
+to the latest run once the current session has recorded results. On the first
+open after a cold start, choose a time range or **Last run**. Each view shows
+up to the latest 500 results matching the selected filters. Filter the chart
+and list by local recording time, UUT family, UUT, or
+**Failures only**. The time control offers recent periods and a custom local
+range in `YYYY-MM-DD HH:mm` format. Click a marker on the chart or a row to
+review its images in the evidence preview.
 
-All new session results are also appended immediately to
-`inspection-results/results-live-<UTC time>-<id>.csv`, independently of the
+Inspection results are appended immediately to
+`inspection-results/run-<id>/results-live.csv`, independently of the
 500-point display limit. **Export CSV** in the timeline saves a complete session
-snapshot while recording continues. CSV timestamps use ISO UTC; rows include
-run/specimen identity, cycle/frame, verdict, score, decision settings, evidence
+snapshot while recording continues. CSV rows include ISO timestamps in UTC and in the computer's local time zone,
+run/specimen identity, UUT family and name, cycle/frame, verdict, score, decision settings, evidence
 path and errors. Recording failures appear in the GUI and event log. These CSV
-files supplement the existing per-cycle evidence records; earlier application
-sessions remain in their own CSV files.
+files supplement the existing per-cycle evidence records. Event log and
+Detection results remain session-only.
 
 The QML interface is the sole monitor GUI. Both `rdt-monitor` and
 `rdt-monitor-qml` launch it. The legacy Widgets main window, offline inspection
@@ -122,7 +126,7 @@ not two configuration files that operators must manage.
   saving a new revision before use. A changed mark does not prove that the
   specimen pose or inspected surface is compatible with the model.
 - Before accepting camera cycles, every run records a complete
-  `run-<id>-setup.json` under `inspection-results`, including specimen details,
+  `run-<id>-setup.json` in its `inspection-results/run-<id>/` folder, including specimen details,
   marker references, detector/family identities, setup identity, and source-recipe
   hash. Storage failure blocks starting. Inspection evidence references this snapshot
   and its hash. These files preserve the run configuration, not reboot recovery.
@@ -168,57 +172,62 @@ The QML window has a conventional **File / Edit / View / Tools / Help** menu bar
 File contains recipe loading (Ctrl+O), results and Exit; Edit contains specimen
 focus and camera connection actions. View contains light appearance and run details.
 Tools groups offline inspection, collection/training and diagnostics/replay; Help
-contains About. Camera connection and specimen/recipe setup stay on the front
-panel, with Start/Stop beside the latest inspection. Use **Tools → Offline
+contains About. Use **Tools → Offline
 inspection**, **File → Open results folder**, and **View → Settings** for the
 other tools. Shared actions keep menu and command behavior aligned.
 Both color themes and the compact
 960 x 640 layout are supported.
 
-The operating layout follows the supplied gui1.0 reference: branding, Specimen &
-recipe, Camera source and Station session share a top row at 1280 logical pixels
-and above. At narrower widths, branding wraps above the three setup cards. The
-compact actual-specimen serial remains editable in Specimen & recipe. Read-only
-recipe information shows saved part name/batch and the detector's OpenVINO type,
-hash prefix, threshold and review margin; hover exposes complete metadata. Missing
-metadata is explicit, and replay does not present a retained live detector as active.
-The lock switch sits in the Station session header and remains usable while locked.
-Warnings/latched alarms appear above Latest inspection in a scrollable right-hand
-status area; Start/Stop stay pinned. The bottom row is Event log, Run summary, ROI.
+The header places the RDT identity and recipe and specimen setup on the left.
+The run-status lamp sits on the right, with a label beside each segment. Red
+indicates a stopped run or camera fault, amber a warning or transition,
+green active monitoring, collection or training, and blue a ready run.
+The current segment pulses while its label stays highlighted.
+An empty station highlights Load recipe and shows a short setup hint. With a
+recipe selected, its name appears above the UUT family, UUT name, article number
+and detector details. Load recipe and the editable specimen serial sit together at
+the right of the recipe panel. The detector summary shows the OpenVINO model
+type, hash prefix, threshold and review margin when available. Hover over the
+metadata for full values, including the saved part and batch. The header labels
+missing metadata and identifies counting-only replay. The camera preview header
+contains the camera connection icon, channel and camera status. The right sidebar
+places the scrollable **Messages** panel above **Latest inspection**, with
+**Start/Restart** and **Stop** buttons below the verdict. Hover over an icon or
+focus it with the keyboard to see its action. Messages show synchronization,
+faults, coverage warnings and latched alarms. The bottom row holds Event log and
+ROI. The clock icon beside the log tabs opens the timeline.
 
-The **Run summary · Unqualified**
-card shows evidence-backed Pass (no defect detected), Fail (defect detected), and
-Review counts for the current run, with a stacked distribution chart. Yield is
-`Pass / (Pass + Fail + Review)`, shown as a percentage; no completed inspections
-shows a dash. Pending, uninspected and counting-only cycles never increase yield.
-Missing evidence also excludes a result from Pass/Fail/Review, while the separate
-latched defect alarm keeps its existing behavior. Counts survive Stop and recovery
-within the same run and reset on a new Start. In short windows with an alarm, a
-compact summary keeps counts/chart contained; coverage totals remain visible in
-Monitoring control, and the yield tooltip explains the denominator. The chart adds
-no plotting dependency and never recalculates an inspection verdict.
+The **Run summary** at the left of the status lamp shows percentage bars for
+evidence-backed Pass, Fail and Review outcomes. Its local-time range starts at
+the beginning of the run or the latest **Reset** and ends at the latest included
+inspection completion. **Reset** starts a fresh summary while preserving recorded
+results, cycle counts and alarms. Hover over the chart for exact counts and yield
+(`Pass / (Pass + Fail + Review)`). Pending, uninspected and counting-only cycles
+do not contribute to the chart. The summary survives Stop and recovery within the
+same run. A new Start begins a new summary.
 
 Choose **View → Lock window size** to fix the current window width and height.
 The menu item is checked while fixed. Uncheck it to restore resizing and the
 previous size limits. This setting applies to the current application session;
 the GUI lock also prevents changing it until the interface is unlocked.
 
-The camera uses one **Connect camera / Disconnect camera** button whose command
-follows the actual acquisition state. The **Lock GUI** switch in Station session disables all
-GUI operations, including Start/Stop, camera/recipe changes, menus, shortcuts,
-image controls and window closing. The switch remains usable: on means locked,
-off means unlocked. Acquisition, inspection, preview refresh and event logging
-continue while locked. Switch it off before stopping or closing. This is a
-session-local accidental-input guard, not user authentication; a new session opens unlocked.
+Use the camera toolbar or **View → Hide log and results panels** to reclaim space
+while keeping the recipe header visible. **Focus camera preview** (Ctrl+Shift+F)
+condenses the top bar and keeps the run summary, status lamp, Messages, Latest
+Inspection and Start/Stop accessible. The preview keeps its aspect ratio and
+overlays in either view.
 
-The Station session panel shows a semantic monitoring-status light, a live
-workstation-local timestamp with its time zone, and the OS user running the
-application. The Windows user is displayed without a separate app login. Missing
-OS identity is shown as Unavailable. Time and status continue refreshing while
-the interface is locked. **View → Settings** provides
-light/dark appearance, Original/anomaly-map preference and Lock GUI; changes apply
-immediately, and Close dismisses the panel. The status light describes monitoring
-health, independently of inspection verdicts and latched defects.
+The camera uses one **Connect camera / Disconnect camera** button whose command
+follows the actual acquisition state. The **Lock GUI** switch under **View → Settings**
+disables GUI operations, including Start/Stop, camera and recipe changes, menus,
+shortcuts, image controls and window closing. Acquisition, inspection, preview
+refresh and event logging continue while locked. Use **Unlock GUI** beside the
+run-status light to resume control. Each new session opens unlocked.
+
+**View → Settings** shows the current Windows user and provides the light/dark
+appearance, original/anomaly-map preference and GUI lock. Changes apply immediately,
+and Close dismisses the panel. The run-status light describes monitoring state
+independently of the latest inspection verdict and latched defects.
 
 The QML interface provides camera connection, recipe loading, confirmed Start/Stop,
 source health, counters, a bounded event log and the shared light/dark preference.
@@ -246,7 +255,7 @@ Collect/train opens the QML Collection, Review and Training stages.
 Only one monitor process should own the camera at a time.
 
 For collection, connect the camera, enter the actual specimen serial and choose Auto
-or Manual with a target of 20-30 candidates. Auto requires an explicitly configured
+or Manual with a target of 20–100 candidates (default 30). Auto requires an explicitly configured
 counting-only synchronization run; it attaches the existing exact-cycle callback.
 Manual requires one Capture cycle command per completed cycle, a fresh distinct
 frame and completion of the previous image write. Select Use camera frame / new draft,
@@ -353,12 +362,13 @@ this is **not** a qualified production inspection implementation.
   Keyboard navigation follows specimen, connection, recipe, run controls, results,
   and Details. Compact collection windows
   scroll the settings panel rather than forcing the dialog beyond the screen.
-- The industrial monitoring layout places the framed camera view on the left,
-  a circular **Inspection result** on the right, and **Monitoring control** below it.
+- The monitoring layout places the framed camera view on the left. The right
+  sidebar shows messages, the latest inspection result and run controls. Cycle
+  counts are in Run summary.
   The circle means the latest inspection only: **Normal**, **Needs review**,
   **Defect**, or **Not inspected** (grey). It never means the station is healthy.
   The separate defect alarm remains latched after later normal cycles.
-  Start/Stop, Load recipe and results are always visible in the control panel.
+  Load recipe is in the header. Use **File → Open results folder** to view saved results.
   The camera header independently reports connection/freshness; a live preview does
   not imply an inspected or normal specimen. Details remain hidden initially.
 - The bottom-right **Latest inspection ROI** shows the exact crop from the latest
@@ -464,10 +474,11 @@ The appearance recognizer and timing settings still require physical-machine qua
   Position observations remain unknown defect assessments, not successful inspections.
 7. Choose **Stop** to stop synchronization while keeping a healthy camera preview
   connected. Stopping ends the current run; starting again requires fresh setup and confirmation.
-  If synchronization is lost, inspection stays stopped but a healthy camera preview
-  continues. Review the stated reason, then choose **Restart** on the main screen and
-  confirm setup again. Restart creates a new run and resets its observed-cycle count;
-  cancelling retains the original lost state. Recovery never happens automatically.
+  If synchronization is lost, inspection waits while a healthy camera preview continues.
+  For a recoverable fault on the same camera and setup, choose **Continue**. Both start
+  marks must be stable again before the next cycle is accepted. The current run and
+  its observed count are retained. Cycles during the coverage gap are unknown.
+  Use **Stop** and then **Start** to change the setup or create a new run.
 8. Choose **Disconnect camera** to release the device. Actual camera failures and
   stalled reads require explicit reconnection after the worker releases the camera.
 
@@ -526,7 +537,7 @@ Open **Inspection > Collect and train** for the explicit development workflow:
 
 1. Connect the camera and enter the actual specimen ID. In the **Collection** tab,
   select **Cycle cutoff: Auto** or **Manual**. Choose **Use camera frame** and draw
-  the independent **Training ROI** around the specimen surface. Select 20-30 images
+  the independent **Training ROI** around the specimen surface. Select 20–100 images
   and an output directory, then **Collect candidates**.
 2. Capture according to the selected mode:
   - **Auto** (default): configure/start synchronization as above. One original PNG
@@ -677,6 +688,10 @@ normal/defect validation. No online learning or automatic model replacement occu
    ```text
    inspection-results/
      run-<id>/
+       run-<id>-setup.json
+       results-live.csv
+       run-<id>-failure-policy.json  (when triggered)
+       cycle-photos/                 (when enabled)
        green-normal/
          cycle-00000001/
            source.png
@@ -724,6 +739,42 @@ uv sync --project application\rdt_monitor --group dev --extra inference
 This is a commissioning tool, not qualified 24/7 operation. The default threshold
 and normal-only training are not evidence of defect recall. Validate independent
 normal and defective specimens before trusting the model.
+
+### Reading per-cycle inspection evidence
+
+In **Results timeline**, select a result and use the evidence preview to switch
+between **ROI**, **Anomaly map**, and **Original frame**. Use **Open evidence folder**
+to inspect the underlying files.
+
+| File | What to look for |
+| --- | --- |
+| `result.json` | Start with `outcome`, the recorded verdict, and compare it with `model_verdict`. Check `score`, `threshold`, and `review_margin` for the decision. Check `error` and `missing_images` before interpreting an incomplete record. |
+| `roi.png` | The exact crop sent to the detector. Check whether the intended surface is visible, sharp, and positioned consistently. |
+| `map.png` | The anomaly map aligned pixel-for-pixel to `roi.png`. Brighter pixels indicate a stronger local response. Use those areas to guide visual review. |
+| `source.png` | The full captured frame. Use it to check specimen pose, lighting, and the position of the crop. The JSON `roi` field gives `[left, top, right, bottom]` in source pixels, with right and bottom excluded. |
+
+`recorded_utc` is the result recording time in UTC. `received_at` is the host
+monotonic frame timestamp in seconds. Use `run_id`, `cycle`, and `frame_id` to
+identify the exact inspection.
+
+The detector reports a whole-ROI anomaly score. Scores below
+`threshold - review_margin` are **Pass**. Scores inside that band, including
+both endpoints, are **Review**. Scores above `threshold + review_margin` are
+**Fail**. The score has no probability interpretation. Use `score_saturated`
+and, when available, `pre_clamp_score` to see whether the export capped the
+score. A bright region in the map is a location to investigate for damage
+or imaging variation.
+
+**Worked example — run `f309dfd82647`, Cycle 12.** Frame 3268 was recorded at
+`2026-11-28 16:43:05 +0800`. Its score was **0.8454**, above the upper
+review boundary of **0.550** for a threshold of **0.500** and a margin of
+**0.050**. The recorded outcome was **Defect detected**, with no saturation or
+missing images. The 1280 × 720 source was cropped at `[536, 288, 669, 410]`,
+producing a 133 × 122 ROI containing the handwritten `20`. The strongest map
+responses were along the left and right sides of the crop, with the peak at the
+right edge. For review, compare a Pass image from the same recipe at the same
+scale. Check where the strokes sit relative to the crop edges and whether side
+lighting or shadows have changed before attributing the response to damage.
 
 ## Offline Defect Inspection
 
@@ -1019,7 +1070,7 @@ health/evidence guarantees, and target-PC acceptance gates are implemented.
 
 Training candidate collection does not require an actual specimen ID. In Collect /
 Review / Train, connect the camera, choose a fresh frame, draw the training ROI,
-and set a target of 20–30 images. The panel lists unmet prerequisites. For manual UUT movement, the operator captures each sample explicitly; robot
+and set a target of 20–100 images. The panel lists unmet prerequisites. For manual UUT movement, the operator captures each sample explicitly; robot
 movement uses the current counting-only marker synchronization for automatic capture. Candidate images still require review and explicit
 undamaged confirmation before training, and trained models are never activated
 automatically.
@@ -1041,15 +1092,22 @@ movement still captures each sample on the operator's command. Robot mode starts
 the existing counting-only synchronization only after setup confirmation. Marker
 locations and behavior require physical test cycles; no marks are inferred.
 
+The **Prepare inspection recipe** window guides you through **Collect**,
+**Review**, **Train**, and **Save**. Review each image and confirm the specimen
+condition before continuing to Train. Finishing training or selecting an
+existing model takes you directly to Save. Enter the recipe name and UUT
+details there. The save panel shows any missing requirement beside the button.
+If markers need confirmation, **Set up markers…** takes you to Collect and
+returns you to Save after a matching setup is confirmed.
+
 An inspection recipe combines UUT details, the confirmed Start and Position
 marker setup, inspection ROI, decision settings and the trained model binding.
-After commissioning markers and selecting a trained model, enter the recipe
-and UUT information and choose **Save inspection recipe** once. The resulting
+Choose **Save inspection recipe** to write the recipe. The resulting
 JSON is the single recipe to select for detection; its OpenVINO model bundle is
 created automatically beside it, and both must be kept together when copying.
 Existing collections can use **Use camera for marker setup** without discarding
 the collection or the selected export. Models recorded by completed training
-jobs appear in the collection's Training panel for explicit selection.
+jobs appear in the Train step for explicit selection.
 Saving or loading a recipe does not start monitoring. Existing marker-only and
 older inspection recipes remain supported; physical commissioning and defect
 accuracy validation are still required.
@@ -1078,13 +1136,21 @@ independent accuracy test. Verify new camera returns excluded from training
 before using a model. Live preprocessing uses floating-point RGB resizing to
 match training, including antialiasing when reducing image dimensions.
 
-## Camera channel
+## Camera settings
 
-Use **Camera → Select channel…** to select a camera and connect or disconnect it.
-The selected channel is remembered on this computer for the next startup.
-Camera channels are independent of recipes. The live-preview header displays the
-channel, a colored status indicator, and connection state. Disconnect before
-changing the channel.
+Use **Camera → Camera settings…** to select a channel, a resolution, capture FPS
+and Windows exposure. Disconnect before editing. Resolution can use the driver
+default or request 640 × 480, 1280 × 720 or 1920 × 1080. FPS 0 leaves the driver
+default in place. Choose **Automatic** or **Manual** under **Exposure mode**.
+In Manual mode, choose an exposure time in milliseconds. Switching to Automatic
+retains the last manual time for the channel. **Keep driver setting** uses the
+current exposure mode and time from the driver.
+
+Settings are stored on this computer per channel and applied on connect.
+Available combinations depend on the driver. The dialog shows the frame
+dimensions, driver-reported FPS when available, and the recent frame receipt rate
+on the host. DirectShow requests MJPEG for 1920 × 1080 at 30 FPS. Use a recipe with
+matching source dimensions after changing resolution.
 
 ## Saturated anomaly scores
 

@@ -17,10 +17,10 @@ import cv2
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import QObject, QProcess, Qt
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickControls2 import QQuickStyle
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
 import rdt_monitor.collection_presentation as collection_ui
@@ -124,11 +124,12 @@ def review_all(session):
     assert session.model.status["canConfirm"]
 
 
-def finish_manual(session):
+def finish_manual(session, target=20):
     model = session.model
+    model.editField("target", target)
     model.collect()
     writer = model._collection
-    for cycle in range(1, 21):
+    for cycle in range(1, target + 1):
         session.camera.send(np.full((24, 32, 3), cycle, np.uint8))
         session.vm.poll()
         assert model.status["canCapture"]
@@ -175,11 +176,12 @@ def test_safe_startup_without_camera_and_no_automatic_jobs(application):
         vm.dispose()
 
 
-def test_manual_exact_frames_target_review_and_explicit_training(session):
-    writer = finish_manual(session)
+@pytest.mark.parametrize("target", [20, 100])
+def test_manual_exact_frames_target_review_and_explicit_training(session, target):
+    writer = finish_manual(session, target)
     model = session.model
     assert model._document.state == "Awaiting confirmation"
-    assert len(model._document.records) == 20
+    assert len(model._document.records) == target
     assert not model.status["confirmed"] and not model.status["canTrain"]
     assert not model.training and session.vm.controller.run_record is None
     for cycle, record in enumerate(model._document.records, 1):
@@ -192,6 +194,73 @@ def test_manual_exact_frames_target_review_and_explicit_training(session):
     assert model.status["canTrain"] and not model.training
     assert session.vm.status["verdict"] == "Not inspected"
     assert not list(session.root.glob("**/training-*"))
+
+
+@pytest.mark.parametrize("marker_width", [32, 64])
+def test_training_reuses_the_markers_confirmed_for_this_collection(session, monkeypatch, marker_width):
+    from rdt_monitor.recipes import SpecimenDetails
+    from rdt_monitor.replay import MarkerAppearance
+
+    model = session.model
+    appearance = MarkerAppearance(tuple(range(256)) * 4)
+    recipe = ReplayRecipe(
+        SyncConfig(2, 0.3, 4),
+        Region(0, 0, 0.25, 0.25),
+        Region(0.75, 0.75, 0.25, 0.25),
+        marker_appearance=appearance,
+        position_appearance=appearance,
+    )
+    setup = StoredRecipe(
+        "TRAINING-COLLECTION", recipe, marker_width, 24, specimen=SpecimenDetails(family="Confirmed family")
+    )
+    model.record_marker_setup(setup)
+    writer = finish_manual(session)
+    manifest = writer.folder / "collection.json"
+    assert load_document(manifest).marker_setup == setup
+    model.loadCollection(str(manifest))
+    assert model.status["markersConfirmed"]
+    review_all(session)
+    model.editField("familyName", "Training with confirmed markers")
+    model.setConfirmed(True)
+
+    contract = """
+import json
+import sys
+from pathlib import Path
+from rdt_monitor.training import train_collection
+
+def backend(dataset, output):
+    model = output / "model.xml"
+    model.write_bytes(b"model test contract")
+    model.with_suffix(".bin").write_bytes(b"weights test contract")
+    return model
+
+manifest = Path(sys.argv[1])
+exported = train_collection(manifest, sys.argv[2], True, backend)
+Path(sys.argv[3]).write_text(json.dumps({"model": str(exported.relative_to(manifest.parent)), "qualified": False}))
+"""
+    monkeypatch.setattr(
+        model,
+        "_launch_training",
+        lambda program, arguments: model.process.start(
+            sys.executable, ["-c", contract, str(manifest), model._digest, str(model._result_path)]
+        ),
+    )
+    model.train()
+    until(session, lambda: not model.training)
+    assert model.status["canExport"], model.status["error"]
+    assert load_document(manifest).marker_setup == setup
+    output = session.root / "inspection.json"
+    if marker_width == 32:
+        assert model.status["saveReady"]
+        model.saveCompleteRecipe(str(output))
+        saved = load_recipe(output)
+        assert saved.recipe == recipe and saved.specimen.family == "Confirmed family"
+    else:
+        assert not model.status["saveReady"]
+        assert any("resolution" in issue for issue in model.status["saveIssues"])
+        model.saveCompleteRecipe(str(output))
+        assert not output.exists()
 
 
 def test_capture_reserves_source_and_requires_fresh_distinct_frame(session):
@@ -220,7 +289,7 @@ def test_capture_reserves_source_and_requires_fresh_distinct_frame(session):
     assert model._document.state == "Incomplete" and not model.status["canTrain"]
 
 
-@pytest.mark.parametrize("target", [19, 31, 20.5, float("nan")])
+@pytest.mark.parametrize("target", [19, 101, 20.5, float("nan")])
 def test_invalid_target_cannot_create_writer(session, target):
     session.model.editField("target", target)
     session.model.collect()
@@ -233,6 +302,8 @@ def test_auto_capture_uses_exact_cycle_callback_and_detaches_after_target(sessio
     record = RunRecord("auto-generated", "GENERATED-001", "counting-v1", "Generated camera", datetime.now(UTC))
     session.vm.controller.start(record, mode=RunMode.DEVELOPMENT, readiness=Readiness())
     session.model.editField("mode", "auto")
+    setup = StoredRecipe("TRAINING-COLLECTION", recipe, 32, 24)
+    session.model.record_marker_setup(setup)
     session.camera.send(np.full((24, 32, 3), 255, np.uint8))
     session.vm.poll()
     session.model.collect()
@@ -253,6 +324,7 @@ def test_auto_capture_uses_exact_cycle_callback_and_detaches_after_target(sessio
     assert session.vm.status["observed"] == 20
     assert session.vm.status["verdict"] == "Not inspected"
     assert session.model._document.settings.cycle_mode == "auto"
+    assert session.model._document.marker_setup == setup
     assert session.camera.trial._cycle_capture is None
 
 
@@ -533,6 +605,50 @@ def test_training_failure_cancel_and_result_validation(session, candidates, monk
     assert model.status["error"]
 
 
+def test_completed_export_can_save_while_training_child_is_still_exiting(session, candidates, monkeypatch):
+    model = session.model
+    model.loadCollection(str(candidates))
+    review_all(session)
+    recipe = ReplayRecipe(SyncConfig(1, 0.2, 4), Region(0, 0, 0.25, 0.25), Region(0.75, 0.75, 0.25, 0.25))
+    model.record_marker_setup(StoredRecipe("TRAINING-COLLECTION", recipe, 32, 24))
+    model.editField("familyName", "Ready before child exit")
+    model.setConfirmed(True)
+    contract = """
+import json
+import sys
+from pathlib import Path
+from time import sleep
+
+result = Path(sys.argv[1])
+print("RDT_TRAINING_STAGE:Checking exported model", flush=True)
+model = result.parent / "model.xml"
+model.write_bytes(b"model contract")
+model.with_suffix(".bin").write_bytes(b"weights contract")
+pending = result.with_suffix(".tmp")
+pending.write_text(json.dumps({"model": model.name, "qualified": False}), encoding="utf-8")
+pending.replace(result)
+print("RDT_TRAINING_STAGE:Checking exported model", flush=True)
+sleep(30)
+"""
+    monkeypatch.setattr(
+        model,
+        "_launch_training",
+        lambda program, arguments: model.process.start(sys.executable, ["-c", contract, str(model._result_path)]),
+    )
+    model._training_cleanup.setInterval(2000)
+    model.train()
+    until(session, lambda: model.status["saveReady"])
+    assert model.process.state() == QProcess.ProcessState.Running
+    assert not model.training and model.status["trainingPhase"] == "Export ready · unqualified"
+    output = session.root / "inspection.json"
+    model.saveCompleteRecipe(str(output))
+    assert load_recipe(output).recipe == recipe
+    until(session, lambda: model.process.state() == QProcess.ProcessState.NotRunning)
+    assert model.status["saveReady"] and not model.status["error"]
+    assert model.status["trainingPhase"] == "Export ready · unqualified"
+    assert model.status["savedRecipe"] == str(output.resolve())
+
+
 def test_export_confinement_and_invalid_band_cannot_save_recipe(session, candidates):
     model = session.model
     model.loadCollection(str(candidates))
@@ -559,7 +675,7 @@ def test_export_confinement_and_invalid_band_cannot_save_recipe(session, candida
 
 
 @pytest.mark.parametrize("light", [False, True])
-def test_native_three_stage_controls_and_review_are_accessible(session, candidates, light, tmp_path):
+def test_native_four_step_controls_and_review_are_accessible(session, candidates, light, tmp_path):
     session.vm._light = light
     engine = create_engine(session.vm)
     root = engine.rootObjects()[0]
@@ -572,20 +688,20 @@ def test_native_three_stage_controls_and_review_are_accessible(session, candidat
         popup.open()
         for width, height in ((960, 640), (1440, 900)):
             root.resize(width, height)
-            for stage in range(3):
+            for stage in range(4):
                 popup.setProperty("stage", stage)
                 QTest.qWait(50)
                 canvas = root.findChild(QQuickItem, "trainingCanvas")
                 assert canvas.width() >= root.width() - 380 and canvas.height() >= 180
                 names = (
-                    ("collectCandidates", "loadCandidateCollection")
-                    if stage == 0
-                    else ("trainPatchCore", "confirmUndamaged")
-                )
-                if stage == 2:
-                    names += ("saveCandidateRecipe",)
+                    ("collectCandidates", "loadCandidateCollection"),
+                    ("continueToTrain", "confirmUndamaged"),
+                    ("trainPatchCore",),
+                    ("saveCandidateRecipe",),
+                )[stage]
                 for name in names:
                     control = root.findChild(QQuickItem, name)
+                    assert control.isVisible()
                     position = control.mapToItem(None, 0, 0)
                     assert 0 <= position.y() and position.y() + control.height() <= root.height()
                 assert root.grabWindow().save(str(tmp_path / f"collection-{light}-{stage}-{width}.png"))
@@ -597,6 +713,16 @@ def test_native_three_stage_controls_and_review_are_accessible(session, candidat
         QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center.toPoint())
         until(session, lambda: session.model.status["canReview"])
         assert session.model.status["sample"] == 2
+        if light:
+            review_all(session)
+            checkbox = root.findChild(QQuickItem, "confirmUndamaged")
+            next_step = root.findChild(QQuickItem, "continueToTrain")
+            assert not next_step.isEnabled()
+            QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, checkbox.mapToItem(None, 7, 12).toPoint())
+            assert next_step.isEnabled()
+            QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, next_step.mapToItem(None, 25, 12).toPoint())
+            assert popup.property("stage") == 2
+            assert not checkbox.isVisible()
         assert not warnings
     finally:
         session.vm.dispose()
@@ -619,7 +745,7 @@ def test_collection_prerequisites_explain_invalid_target_and_missing_roi(session
     session.model.editField("target", 10)
     session.model.setRegion(0, 0, 0, 0)
     assert not session.model.status["canCollect"]
-    assert "20–30" in session.model.status["prerequisites"]
+    assert "20–100" in session.model.status["prerequisites"]
     assert "ROI" in session.model.status["prerequisites"]
 
 
@@ -735,6 +861,32 @@ def test_collection_marker_tools_visible_for_both_movement_modes(session, mode):
         assert root.findChild(QQuickItem, "collectionConfigure").isEnabled()
         canvas = root.findChild(QQuickItem, "trainingCanvas")
         assert canvas.property("region") == [0.75, 0.75, 0.25, 0.25]
+        assert not canvas.property("showRegionLabels")
+        roi = root.findChild(QQuickItem, "editTrainingRoi")
+        assert len({button.property("selectionColor").name() for button in (roi, start, position)}) == 3
+        assert position.property("highlighted") and not start.property("highlighted")
+        assert position.property("selectionColor") == canvas.property("regionColor")
+
+        image_area = canvas.findChild(QQuickItem, "offlineImageArea")
+        edited = QSignalSpy(canvas.regionEdited)
+
+        def image_point(x, y):
+            return image_area.mapToItem(None, x * image_area.width(), y * image_area.height()).toPoint()
+
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, image_point(0.85, 0.85))
+        assert edited.count() == 0
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, image_point(0.1, 0.1))
+        assert edited.count() == 0
+        assert start.property("highlighted") and not position.property("highlighted")
+        assert start.property("selectionColor") == canvas.property("regionColor")
+
+        QTest.mousePress(root, Qt.LeftButton, Qt.NoModifier, image_point(0.4, 0.4))
+        QTest.mouseMove(root, image_point(0.55, 0.55))
+        QTest.mouseRelease(root, Qt.LeftButton, Qt.NoModifier, image_point(0.55, 0.55))
+        assert edited.count() == 1
+        assert popup.property("regionRole") == 0
+        assert model.status["markerRegions"][0] == pytest.approx([0.4, 0.4, 0.15, 0.15], abs=0.005)
+        assert model.status["region"] == [0.25, 0.25, 0.5, 0.5]
     finally:
         session.vm.dispose()
         root.close()
@@ -778,10 +930,18 @@ def test_existing_collection_can_commission_and_save_one_recipe_without_losing_m
     session.vm._dialogs = SimpleNamespace(confirm_setup=confirm)
     model.configureSynchronization()
     assert model.status["canSaveComplete"]
+    persisted = load_document(candidates)
+    assert persisted.marker_setup == model._marker_setup
+    assert persisted.records == original.records
     model.showReview()
     until(session, lambda: model.status["canReview"])
     assert not model._displaying_commission_frame
-    assert model._document == original and model._export == export.resolve()
+    assert model._document == persisted and model._export == export.resolve()
+    model.loadCollection(str(candidates))
+    until(session, lambda: model.status["canReview"])
+    assert model.status["markersConfirmed"]
+    model.loadExport(str(export))
+    assert model.status["canSaveComplete"]
     model.editField("familyName", "Bottle inspection")
     target = session.root / "bottle-inspection.json"
     model.saveCompleteRecipe(str(target))
@@ -832,15 +992,16 @@ def test_saved_recipe_actions_fit_minimum_window(session, tmp_path):
         assert QTest.qWaitForWindowExposed(root)
         popup = root.findChild(QObject, "collectionPopup")
         popup.open()
-        popup.setProperty("stage", 2)
+        popup.setProperty("stage", 3)
         session.model._saved_recipe_path = tmp_path / "saved-recipe.json"
         session.model.refresh()
         QTest.qWait(80)
-        for name in ("loadSavedInspectionRecipe", "saveCandidateRecipe"):
+        for name in ("loadSavedInspectionRecipe",):
             item = root.findChild(QQuickItem, name)
             pos = item.mapToItem(None, 0, 0)
             assert item.isVisible()
             assert 0 <= pos.y() and pos.y() + item.height() <= root.height()
+        assert not root.findChild(QQuickItem, "saveCandidateRecipe").isVisible()
     finally:
         session.vm.dispose()
         root.close()
@@ -853,7 +1014,7 @@ def test_next_action_requirements_follow_actual_workflow(session, candidates):
     assert model.status["canCollect"]
     assert "specimen" not in " ".join(model.status["prerequisites"]).lower()
     model.editField("target", 10)
-    assert not model.status["targetValid"] and "20–30" in model.status["prerequisites"]
+    assert not model.status["targetValid"] and "20–100" in model.status["prerequisites"]
     model.editField("target", 20)
     model.setMarkerRegion(0, 0.0, 0.0, 0.25, 0.25)
     model.setMarkerRegion(1, 0.0, 0.0, 0.25, 0.25)
@@ -861,6 +1022,7 @@ def test_next_action_requirements_follow_actual_workflow(session, candidates):
     assert "different" in " ".join(model.status["markerIssues"])
     model.setMarkerRegion(1, 0.75, 0.75, 0.25, 0.25)
     assert model.status["canConfigure"]
+    marker_recipe = model.marker_recipe()
     model.loadCollection(str(candidates))
     until(session, lambda: model.status["canReview"])
     assert "Review every sample" in " ".join(model.status["trainingIssues"])
@@ -883,13 +1045,16 @@ def test_next_action_requirements_follow_actual_workflow(session, candidates):
     model.editField("margin", 0.6)
     assert model.status["marginInvalid"]
     model.editField("margin", 0.05)
-    marker_setup = StoredRecipe("TRAINING-COLLECTION", model.marker_recipe(), 32, 24)
+    assert model.marker_recipe() is None
+    marker_setup = StoredRecipe("TRAINING-COLLECTION", marker_recipe, 32, 24)
     model.record_marker_setup(marker_setup)
     model.editField("familyName", "Bottle inspection")
     assert model.status["saveReady"] and not model.status["saveIssues"]
 
 
 def test_required_recipe_fields_show_highlights_and_block_save(session, candidates):
+    from rdt_monitor.recipes import RecipeProfile, SpecimenDetails
+
     model = session.model
     model.loadCollection(str(candidates))
     until(session, lambda: model.status["canReview"])
@@ -897,7 +1062,15 @@ def test_required_recipe_fields_show_highlights_and_block_save(session, candidat
     export.parent.mkdir()
     export.write_bytes(b"model contract")
     export.with_suffix(".bin").write_bytes(b"weights contract")
-    model.loadExport(str(export))
+    markers = ReplayRecipe(SyncConfig(1, 0.2, 4), Region(0, 0, 0.25, 0.25), Region(0.75, 0.75, 0.25, 0.25))
+    base = StoredRecipe(
+        "REFERENCE", markers, 32, 24,
+        profile=RecipeProfile("a" * 32, "b" * 32, "Existing recipe"),
+        specimen=SpecimenDetails(family="Existing family"),
+    )
+    save_recipe(session.root / "existing-family.json", base)
+    session.vm.recipeLibrary.setDirectory(str(session.root))
+    assert session.vm.recipeLibrary.status["families"] == ["Existing family"]
     engine = create_engine(session.vm)
     root = engine.rootObjects()[0]
     try:
@@ -906,8 +1079,12 @@ def test_required_recipe_fields_show_highlights_and_block_save(session, candidat
         assert QTest.qWaitForWindowExposed(root)
         popup = root.findChild(QObject, "collectionPopup")
         popup.open()
-        popup.setProperty("stage", 2)
         QTest.qWait(50)
+        assert popup.property("stage") == 1
+        model.loadExport(str(export))
+        assert popup.property("stage") == 3
+        assert not root.findChild(QQuickItem, "trainPatchCore").isVisible()
+        assert not root.findChild(QQuickItem, "confirmUndamaged").isVisible()
 
         def find_visual(item, name):
             if item.objectName() == name:
@@ -923,17 +1100,43 @@ def test_required_recipe_fields_show_highlights_and_block_save(session, candidat
         requirements = root.findChild(QQuickItem, "saveRequirements")
         save = root.findChild(QQuickItem, "saveCandidateRecipe")
         assert recipe_name.property("attention")
-        assert "recipe name" in requirements.property("text").lower()
-        assert "marker" in requirements.property("text").lower()
+        assert "recipe name" in requirements.property("helpText").lower()
+        assert "marker" in requirements.property("helpText").lower()
+        assert "marker" in root.findChild(QQuickItem, "collectionNextAction").property("text").lower()
+        help_popup = requirements.findChild(QObject, "saveRequirementsPopup")
+        assert not help_popup.property("visible")
+        QTest.mouseClick(
+            root, Qt.LeftButton, Qt.NoModifier,
+            requirements.mapToItem(None, requirements.width() / 2, requirements.height() / 2).toPoint(),
+        )
+        assert help_popup.property("visible")
+        QTest.keyClick(root, Qt.Key_Escape)
+        assert not help_popup.property("visible") and popup.property("visible")
         assert not save.isEnabled()
         model.editField("familyName", "Bottle inspection")
         model.editField("uutArticle", "123")
         QTest.qWait(30)
         assert not recipe_name.property("attention") and article.property("attention")
-        assert "12 digits" in requirements.property("text")
+        assert "12 digits" in requirements.property("helpText")
         model.editField("uutArticle", "001234567890")
         QTest.qWait(30)
         assert not article.property("attention")
+        family = find_visual(popup.property("contentItem"), "trainingFamilyPicker")
+        assert family.property("count") == 2
+        family.forceActiveFocus()
+        QTest.keyClick(root, Qt.Key_Down)
+        assert model.status["values"]["uutFamily"] == "Existing family"
+        configure = root.findChild(QQuickItem, "configureMarkersForSave")
+        point = configure.mapToItem(None, configure.width() / 2, configure.height() / 2).toPoint()
+        QTest.mouseClick(root, Qt.LeftButton, Qt.NoModifier, point)
+        assert popup.property("stage") == 0
+        model.record_marker_setup(replace(base, specimen=SpecimenDetails(family="Marker source family")))
+        assert popup.property("stage") == 3
+        assert model.status["values"]["uutFamily"] == "Existing family"
+        assert save.isEnabled()
+        saved = session.root / "new-inspection.json"
+        model.saveCompleteRecipe(str(saved))
+        assert load_recipe(saved).specimen.family == "Existing family"
     finally:
         session.vm.dispose()
         root.close()

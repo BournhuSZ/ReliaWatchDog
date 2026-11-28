@@ -7,12 +7,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from getpass import getuser
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
 
+import cv2
+import numpy as np
 from PySide6.QtCore import (
     Property,
     QAbstractListModel,
@@ -29,24 +32,36 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtQuick import QQuickImageProvider
 
+from rdt_monitor.camera import CameraPreview, create_camera
+from rdt_monitor.collection import local_file
 from rdt_monitor.collection_presentation import CollectionModel
 from rdt_monitor.controller import MonitorController, SourcePoll
 from rdt_monitor.domain import SyncState
 from rdt_monitor.failure_policy import FailurePolicy
-from rdt_monitor.lifecycle import InspectionOutcome, RunMode, RunState
+from rdt_monitor.lifecycle import InspectionOutcome, RunMode, RunSnapshot, RunState
 from rdt_monitor.live import LiveInspection
 from rdt_monitor.offline_presentation import OfflineInspectionModel
 from rdt_monitor.palette import colors
 from rdt_monitor.paths import INSPECTION_DIRECTORY
 from rdt_monitor.recipe_library import RecipeLibrary
-from rdt_monitor.rendering import inspection_overlay
+from rdt_monitor.rendering import inspection_overlay, roi_overlay
 from rdt_monitor.replay import Image, fixture_recipe
 from rdt_monitor.replay_settings import parse_settings, settings_values
 from rdt_monitor.result_timeline import ResultTimeline
 from rdt_monitor.setup_presentation import SetupModel
 
 if TYPE_CHECKING:
+    from rdt_monitor.cycle_photos import CyclePhotos
     from rdt_monitor.dialogs import MonitorDialogs
+    from rdt_monitor.recipes import StoredRecipe
+    from rdt_monitor.setup_choice import SetupChoice
+
+
+CAMERA_RESOLUTIONS = (None, (640, 480), (1280, 720), (1920, 1080))
+CAMERA_RESOLUTION_LABELS = ["Driver default", "640 × 480", "1280 × 720", "1920 × 1080"]
+CAMERA_EXPOSURE_STEPS = tuple(range(-16, 1))
+CAMERA_EXPOSURE_LABELS = [f"{1000 * 2**step:.4g} ms" for step in CAMERA_EXPOSURE_STEPS]
+DEFAULT_CAMERA_CAPTURE = (0, 0, 0, CAMERA_EXPOSURE_STEPS.index(-7))
 
 
 class EventLogModel(QAbstractListModel):
@@ -136,7 +151,7 @@ class FrameProvider(QQuickImageProvider):
         Raises:
             ValueError: If a caller requests an unbounded/unknown channel.
         """
-        if channel not in {"preview", "roi", "roiRaw"}:
+        if channel not in {"preview", "roi", "roiRaw", "historicalRoi"}:
             raise ValueError("Only bounded preview and ROI channels are supported")
         image = QImage(
             pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0], QImage.Format.Format_BGR888
@@ -202,9 +217,12 @@ class MonitorViewModel(QObject):
         self.events = EventLogModel(self)
         self.results = EventLogModel(self)
         self._status: dict[str, object] = {}
+        self._summary_baseline: RunSnapshot | None = None
+        self._summary_reset_at: datetime | None = None
         self._preview = self._roi = self._notice = ""
         self._roi_raw = ""
         self._specimen = ""
+        self._timeline_run_identity = ("", "", "")
         try:
             self._session_user = getuser()
         except (OSError, KeyError, ImportError):
@@ -212,6 +230,8 @@ class MonitorViewModel(QObject):
         self._dialogs = dialogs
         self._output_root = output_root if output_root is not None else INSPECTION_DIRECTORY
         self.timeline = ResultTimeline(self._output_root, self)
+        self._timeline_photo_writer: CyclePhotos | None = None
+        self._timeline_photos_seen = 0
         self._worker_factory = worker_factory
         self._setup_open = False
         self._replay_path = ""
@@ -223,10 +243,13 @@ class MonitorViewModel(QObject):
         self._result_cycle = self._result_frame = 0
         self._score = self._threshold = self._margin = "-"
         self._score_detail = ""
+        self._mark_return_warning = ""
         self._evidence = "Not recorded"
         self._evidence_detail = ""
         self._verdict = "Not inspected"
         self._last_source_state = ""
+        self._logged_sync_fault_run = ""
+        self._logged_sync_recovery = ("", 0)
         self._close_notified = False
         self._settings = QSettings("Anomalib", "RDT Reliability Monitor")
         if not hasattr(self.controller, "camera_index"):
@@ -235,6 +258,7 @@ class MonitorViewModel(QObject):
             except (TypeError, ValueError):
                 channel = 0
             self.controller.camera_index = channel if 0 <= channel <= 16 else 0
+        self._camera_capture = self._read_camera_capture(self.controller.camera_index)
         self._light = self._settings.value("display_mode", "dark") == "light"
         try:
             self._failure_policy = FailurePolicy(
@@ -366,7 +390,7 @@ class MonitorViewModel(QObject):
     @Slot()
     def exportResults(self) -> None:
         """Export all results received this session, including those outside the timeline."""
-        if self._dialogs is None or not self.timeline.count:
+        if self._dialogs is None or not self.timeline.has_session_results:
             return
         path = self._dialogs.choose_results_export()
         if path is None:
@@ -380,11 +404,65 @@ class MonitorViewModel(QObject):
     @Slot(str)
     def openResultEvidence(self, path: str) -> None:
         """Open the evidence folder for a result present in the recent timeline."""
-        if not any(row.get("evidence") == path for row in self.timeline.rows):
-            return
-        folder = Path(path).parent
-        if folder.is_dir() and folder.resolve().is_relative_to(self._output_root.resolve()):
+        folder = self._result_evidence_folder(path)
+        if folder is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    @Slot(str, result="QVariantMap")
+    def resultEvidenceImages(self, path: str) -> dict[str, QUrl]:
+        """Return local image URLs for an available result in the recent timeline."""
+        folder = self._result_evidence_folder(path)
+        images = {}
+        if folder is not None:
+            photo = Path(path)
+            if self.timeline.is_cycle_photo(photo):
+                try:
+                    photo = local_file(folder, photo.name)
+                    if photo.is_file():
+                        images["source"] = QUrl.fromLocalFile(str(photo))
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                return images
+            for name in ("roi", "map", "source"):
+                try:
+                    candidate = local_file(folder, f"{name}.png")
+                    if candidate.is_file():
+                        images[name] = QUrl.fromLocalFile(str(candidate))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        return images
+
+    def _result_evidence_folder(self, path: str) -> Path | None:
+        if not self.timeline.has_evidence(path):
+            return None
+        try:
+            folder = Path(path).parent.resolve(strict=True)
+            if folder.is_dir() and folder.is_relative_to(self._output_root.resolve()):
+                return folder
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return None
+
+    @Slot(str, bool, result=str)
+    def resultRoiSource(self, path: str, show_map: bool) -> str:
+        """Display a recorded ROI using the same overlay as the live result."""
+        images = self.resultEvidenceImages(path)
+        raw = images.get("roi")
+        if raw is None:
+            return ""
+        heatmap = images.get("map")
+        if show_map and heatmap is not None:
+            try:
+                crop = cv2.imdecode(np.frombuffer(Path(raw.toLocalFile()).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+                anomaly_map = cv2.imdecode(
+                    np.frombuffer(Path(heatmap.toLocalFile()).read_bytes(), np.uint8), cv2.IMREAD_GRAYSCALE
+                )
+                if crop is not None and anomaly_map is not None and crop.shape[:2] == anomaly_map.shape:
+                    overlay = roi_overlay(crop, anomaly_map.astype(np.float32) / 255)
+                    return self.provider.publish("historicalRoi", overlay)
+            except (OSError, cv2.error):
+                pass
+        return raw.toString()
 
     @Property(bool, notify=lightModeChanged)
     def lightMode(self) -> bool:
@@ -408,6 +486,7 @@ class MonitorViewModel(QObject):
 
     def _reset_inspection(self) -> None:
         self._score_detail = ""
+        self._mark_return_warning = ""
         self._roi = self._roi_raw = ""
         self._verdict = "Not inspected"
         self._verdict_tone = "neutral"
@@ -416,7 +495,56 @@ class MonitorViewModel(QObject):
         self._evidence, self._evidence_detail = "Not recorded", ""
         self.imageChanged.emit()
 
+    @Slot()
+    def resetRunSummary(self) -> None:
+        """Start a fresh display window without changing the recorded run."""
+        run = self.controller.lifecycle.snapshot
+        baseline = self._summary_baseline
+        if run.record is not None and run.inspected > (
+            baseline.inspected if baseline is not None and baseline.record == run.record else 0
+        ):
+            self._summary_baseline = run
+            self._summary_reset_at = datetime.now(UTC)
+            self._refresh()
+
+    def _run_summary(self, run: RunSnapshot) -> dict[str, object]:
+        baseline = self._summary_baseline
+        if baseline is not None and baseline.record != run.record:
+            self._summary_baseline = baseline = None
+            self._summary_reset_at = None
+        start = self._summary_reset_at or (run.record.started_at if run.record else None)
+        inspected = run.inspected - (baseline.inspected if baseline else 0)
+        end = run.last_inspected_at if inspected else None
+        return dict(
+            passed=run.passed - (baseline.passed if baseline else 0),
+            failed=run.failed - (baseline.failed if baseline else 0),
+            reviewed=run.reviewed - (baseline.reviewed if baseline else 0),
+            startMs=int(start.timestamp() * 1000) if start is not None else None,
+            endMs=int(end.timestamp() * 1000) if end is not None else None,
+            reset=baseline is not None,
+        )
+
+    def _sync_timeline_photos(self) -> None:
+        writer = self.controller.cycle_photos
+        previous = self._timeline_photo_writer
+        if writer is not previous:
+            if previous is not None:
+                self._index_photo_commits(previous, self._timeline_photos_seen)
+            self._timeline_photo_writer = writer
+            self._timeline_photos_seen = 0
+        if writer is not None:
+            self._timeline_photos_seen = self._index_photo_commits(writer, self._timeline_photos_seen)
+
+    def _index_photo_commits(self, writer: CyclePhotos, seen: int) -> int:
+        saved, paths = writer.saved_since(seen)
+        if paths is None:
+            self.timeline.add_cycle_photos(writer.folder.glob("cycle-*-frame-*.jpg"))
+        elif paths:
+            self.timeline.add_cycle_photos(paths)
+        return saved
+
     def _refresh(self) -> None:
+        self._sync_timeline_photos()
         snapshot = self.controller.snapshot()
         camera = snapshot.camera
         pipeline = self.controller.pipeline
@@ -443,6 +571,17 @@ class MonitorViewModel(QObject):
         )
         trial = self.controller.camera.trial if self.controller.camera is not None else None
         replay = snapshot.source_mode == "replay" and pipeline is not None
+        camera_run_active = trial is not None or self.controller.stopping_trial is not None
+        paused = trial is not None and trial.paused
+        counting_camera = camera_run_active and snapshot.run.mode == RunMode.DEVELOPMENT
+        photos = self.controller.cycle_photos
+        run_mode = ""
+        if snapshot.run.record is not None:
+            if snapshot.run.mode != RunMode.DEVELOPMENT:
+                run_mode = "Count and inspect"
+            else:
+                run_mode = "Counting and saving image" if photos is not None else "Counting only"
+        photo_progress = photos.progress() if photos is not None else None
         if replay:
             recipe_name = (
                 f"Replay synchronization · {snapshot.run.record.recipe_version if snapshot.run.record else '-'}"
@@ -456,10 +595,15 @@ class MonitorViewModel(QObject):
         regions = []
         marker_recipe = pipeline.recipe if replay else trial.recipe if trial is not None else None
         if marker_recipe is not None:
-            for name, region, role in (
+            marker_regions = [
                 ("Start", marker_recipe.marker, "startMarker"),
                 ("Position", marker_recipe.position, "positionMarker"),
-            ):
+            ]
+            marker_regions.extend(
+                (f"Mark {index + 2}", mark.region, f"checkpoint{index}")
+                for index, mark in enumerate(marker_recipe.checkpoints, 1)
+            )
+            for name, region, role in marker_regions:
                 regions.append(
                     dict(
                         label=name,
@@ -474,7 +618,7 @@ class MonitorViewModel(QObject):
             self.controller.worker.binding
             if self.controller.worker is not None
             else stored.detector
-            if stored
+            if stored and not counting_camera
             else None
         )
         if binding is not None and not replay:
@@ -500,7 +644,7 @@ class MonitorViewModel(QObject):
             else ("accent" if snapshot.run.state in {RunState.READY, RunState.RUNNING} else "neutral")
         )
         status = dict(
-            runState=snapshot.run.state.value,
+            runState="Paused" if paused else snapshot.run.state.value,
             cameraState=camera.state if camera is not None else "Disconnected",
             cameraLabel=f"Replay · {pipeline.status.state}"
             if replay
@@ -523,6 +667,7 @@ class MonitorViewModel(QObject):
             passed=snapshot.run.passed,
             failed=snapshot.run.failed,
             reviewed=snapshot.run.reviewed,
+            summary=self._run_summary(snapshot.run),
             yieldRate=100 * snapshot.run.passed / snapshot.run.inspected if snapshot.run.inspected else None,
             uninspected=snapshot.run.uninspected,
             pending=snapshot.run.pending,
@@ -533,6 +678,7 @@ class MonitorViewModel(QObject):
                 self._verdict_tone
             ],
             healthTone=health_tone,
+            recipeAvailable=stored is not None or replay,
             recipeName=recipe_name,
             recipePart=(
                 "Replay source · live recipe inactive"
@@ -553,6 +699,8 @@ class MonitorViewModel(QObject):
             recipeModel=(
                 "Model: None · counting-only replay"
                 if replay
+                else "Model: Off"
+                if counting_camera
                 else (
                     f"Model: OpenVINO IR · {stored.detector.model_sha256[:12]} · "
                     f"Threshold {stored.detector.threshold:.3f} ± {stored.detector.review_margin:.3f}"
@@ -565,6 +713,8 @@ class MonitorViewModel(QObject):
             recipeMetadata=(
                 "Replay runs do not activate a live recipe detector."
                 if replay
+                else "Uses the selected marker regions and timing."
+                if counting_camera
                 else (
                     f"Part: {stored.specimen.name or 'Not recorded'}\n"
                     f"Batch: {stored.specimen.batch or 'Not recorded'}\n"
@@ -582,12 +732,31 @@ class MonitorViewModel(QObject):
                 if stored is not None
                 else "Load a recipe to display its saved part and model information."
             ),
-            recipeMode=stored.mode_label if stored is not None and not replay else "Counting only / no detector",
+            recipeMode=run_mode
+            if counting_camera
+            else stored.mode_label
+            if stored is not None and not replay
+            else "Counting only / no detector",
+            runMode=run_mode,
+            cameraRunActive=camera_run_active,
+            cyclePhotosEnabled=photos is not None,
+            cyclePhotosSaved=photo_progress.saved if photo_progress is not None else 0,
+            cyclePhotosPending=photo_progress.pending if photo_progress is not None else 0,
+            cyclePhotosMissed=photo_progress.missed if photo_progress is not None else 0,
+            cyclePhotosError=photo_progress.last_error if photo_progress is not None else "",
             runId=snapshot.run.record.run_id if snapshot.run.record is not None else "-",
             runRecipe=snapshot.run.record.recipe_version if snapshot.run.record is not None else "-",
             runSpecimen=snapshot.run.record.specimen_id if snapshot.run.record is not None else "-",
-            synchronization=snapshot.synchronization.reason if snapshot.synchronization is not None else "Not running",
-            markerStableFrames=marker_recipe.synchronization.stable_frames if marker_recipe is not None else 0,
+            synchronization="Paused · Waiting to resume cycle counting"
+            if paused
+            else snapshot.synchronization.reason
+            if snapshot.synchronization is not None
+            else "Waiting for both marks to establish the start position"
+            if trial is not None
+            else "Not running",
+            synchronizationLost=lost,
+            synchronizationDetail=snapshot.synchronization.fault_detail if lost else "",
+            markerStableFrames=marker_recipe.synchronization.stable_frames if marker_recipe is not None and not paused else 0,
             resultCycle=self._result_cycle,
             resultFrame=self._result_frame,
             score=self._score,
@@ -602,18 +771,38 @@ class MonitorViewModel(QObject):
             if self._evidence == "Not recorded"
             else "review",
             cameraIndex=getattr(self.controller, "camera_index", 0),
+            cameraResolution=self._camera_capture[0],
+            cameraFps=self._camera_capture[1],
+            cameraExposureMode=self._camera_capture[2],
+            cameraExposureTime=self._camera_capture[3],
+            cameraResolutions=CAMERA_RESOLUTION_LABELS,
+            cameraExposures=CAMERA_EXPOSURE_LABELS,
+            cameraFormat=(
+                f"{camera.width} × {camera.height} · "
+                + (f"{camera.reported_fps:g} FPS reported" if camera.reported_fps > 0 else "FPS not reported")
+                + (f" · {camera.received_fps:.1f} FPS received" if camera.received_fps > 0 else "")
+                if camera is not None and camera.state == "Streaming"
+                else camera.reason
+                if camera is not None
+                else ""
+            ),
             canConnect=snapshot.can_connect and not self._setup_open and not self._training.capture_active,
             cameraConnected=self.controller.camera is not None and self.controller.camera.alive,
             canDisconnect=snapshot.can_disconnect and not self._setup_open and not self._training.capture_active,
             canLoadRecipe=snapshot.can_load_recipe and not self._setup_open and not self._training.capture_active,
             canStart=snapshot.can_start and fresh and not self._setup_open and not self._training.capture_active,
-            canStop=snapshot.can_stop or (pipeline is not None and pipeline.alive and not self.controller.closing),
+            canPause=self.controller.can_pause_camera and not self._setup_open and not self._training.capture_active,
+            paused=paused,
+            canStop=snapshot.can_stop
+            or (pipeline is not None and pipeline.alive and not self.controller.closing),
             canEditSpecimen=not self._setup_open
             and not self._training.capture_active
             and not self.controller.closing
             and self.controller.stopping_trial is None
-            and (snapshot.run.state == RunState.STOPPED or lost),
-            restart=bool(lost),
+            and snapshot.run.state == RunState.STOPPED,
+            showContinue=bool(lost and snapshot.synchronization.recoverable),
+            canContinue=self.controller.can_continue_camera(monotonic())
+            and not self._setup_open and not self._training.capture_active,
             setupOpen=self._setup_open,
             regions=regions,
             coverageWarning=(
@@ -621,6 +810,7 @@ class MonitorViewModel(QObject):
                 if snapshot.run.mode != RunMode.DEVELOPMENT and snapshot.run.uninspected
                 else ""
             ),
+            markReturnWarning=self._mark_return_warning,
             canReplay=not snapshot.busy
             and not self.controller.closing
             and not self._setup_open
@@ -658,7 +848,21 @@ class MonitorViewModel(QObject):
         """Request preview-only acquisition through the controller."""
         if self._setup_open or self._training.capture_active:
             return
-        if self.controller.connect_camera(index):
+        capture = self._read_camera_capture(index)
+        resolution, fps, exposure_mode, exposure_time = capture
+        if (resolution, fps, exposure_mode) == (0, 0, 0):
+            connected = self.controller.connect_camera(index)
+        else:
+            exposure = (None, "auto", CAMERA_EXPOSURE_STEPS[exposure_time])[exposure_mode]
+            device_factory = partial(
+                create_camera,
+                resolution=CAMERA_RESOLUTIONS[resolution],
+                fps=fps or None,
+                exposure=exposure,
+            )
+            connected = self.controller.connect_camera(index, factory=partial(CameraPreview, factory=device_factory))
+        if connected:
+            self._camera_capture = capture
             self._settings.setValue("camera_channel", index)
             self._reset_images()
             self._notice = ""
@@ -671,6 +875,39 @@ class MonitorViewModel(QObject):
         if self._status.get("canConnect") and 0 <= index <= 16:
             self.controller.camera_index = index
             self._settings.setValue("camera_channel", index)
+            self._camera_capture = self._read_camera_capture(index)
+            self._refresh()
+
+    def _read_camera_capture(self, index: int) -> tuple[int, int, int, int]:
+        value = self._settings.value(f"camera_capture/{index}", list(DEFAULT_CAMERA_CAPTURE))
+        try:
+            capture = tuple(int(item) for item in value)
+        except (TypeError, ValueError):
+            return DEFAULT_CAMERA_CAPTURE
+        if len(capture) == 3:
+            resolution, fps, exposure = capture
+            capture = resolution, fps, min(exposure, 2), exposure - 2 if exposure >= 2 else DEFAULT_CAMERA_CAPTURE[3]
+        if len(capture) == 4:
+            resolution, fps, exposure_mode, exposure_time = capture
+            if self._valid_camera_capture(resolution, fps, exposure_mode, exposure_time):
+                return resolution, fps, exposure_mode, exposure_time
+        return DEFAULT_CAMERA_CAPTURE
+
+    @staticmethod
+    def _valid_camera_capture(resolution: int, fps: int, exposure_mode: int, exposure_time: int) -> bool:
+        return (
+            0 <= resolution < len(CAMERA_RESOLUTIONS)
+            and 0 <= fps <= 30
+            and 0 <= exposure_mode <= 2
+            and 0 <= exposure_time < len(CAMERA_EXPOSURE_STEPS)
+        )
+
+    @Slot(int, int, int, int)
+    def setCameraCapture(self, resolution: int, fps: int, exposure_mode: int, exposure_time: int) -> None:
+        """Persist the requested capture settings for the selected camera channel."""
+        if self._status.get("canConnect") and self._valid_camera_capture(resolution, fps, exposure_mode, exposure_time):
+            self._camera_capture = resolution, fps, exposure_mode, exposure_time
+            self._settings.setValue(f"camera_capture/{self.controller.camera_index}", list(self._camera_capture))
             self._refresh()
 
     @Slot()
@@ -746,6 +983,23 @@ class MonitorViewModel(QObject):
         self._start_camera_setup(training_only=False)
 
     @Slot()
+    def continueInspection(self) -> None:
+        """Continue the same run after an eligible synchronization fault."""
+        if self._setup_open or self._training.capture_active:
+            return
+        if self.controller.continue_camera_run(monotonic()):
+            self._notice = ""
+            self._logged_sync_fault_run = ""
+            run = self.controller.lifecycle.snapshot
+            self.events.append(
+                "Synchronization recovery requested",
+                "Waiting for both start marks; cycles during the gap are unknown",
+                run.record.run_id,
+                run.observed,
+            )
+        self._refresh()
+
+    @Slot()
     def startTrainingSynchronization(self) -> None:
         """Start counting-only synchronization with an explicit training identity."""
         if self._training.marker_recipe() is None:
@@ -790,7 +1044,6 @@ class MonitorViewModel(QObject):
             if (
                 self.controller.camera is not None
                 and self.controller.camera.trial is not None
-                and not self._status["restart"]
             ):
                 return  # A delayed/repeated Start cannot reopen setup for an active run.
             self._error("Camera is not ready for setup. Wait for a fresh preview and finalize any previous run.")
@@ -803,14 +1056,13 @@ class MonitorViewModel(QObject):
         if frame is None:
             self._error("Choose a fresh camera frame before commissioning markers.")
             return
-        previous = camera.trial
         self._setup_open = True
         self._refresh()
         try:
             choice = self._dialogs.confirm_setup(
                 (self._training.marker_recipe() or fixture_recipe())
                 if training_only
-                else (previous.recipe if previous is not None else self.controller.camera_recipe or fixture_recipe()),
+                else (self.controller.camera_recipe or fixture_recipe()),
                 None if training_only else self.controller.loaded_recipe,
                 "TRAINING-COLLECTION" if training_only else self._specimen.strip(),
                 frame,
@@ -828,43 +1080,76 @@ class MonitorViewModel(QObject):
                 choice.height,
                 choice.details,
                 choice.selection,
+                counting_only=choice.counting_only,
             )
-            if previous is not None:
-                self.controller.stop_camera_run(monotonic())
-                self._consume(self.controller.poll_stopping(monotonic()))
-                if self.controller.stopping_trial is not None:
-                    raise RuntimeError("Previous run is still finalizing; wait and confirm setup again.")
-            if self._worker_factory is None:
-                record = self.controller.start_camera_run(
-                    setup, choice.selection, self._output_root, failure_policy=self._failure_policy
-                )
-            else:
-                record = self.controller.start_camera_run(
-                    setup,
-                    choice.selection,
-                    self._output_root,
-                    worker_factory=self._worker_factory,
-                    failure_policy=self._failure_policy,
-                )
-            if training_only:
-                self._training.record_marker_setup(setup)
-            if not training_only and record.specimen_id != self._specimen:
-                self._specimen = record.specimen_id
-                self.specimenChanged.emit()
-            self._reset_inspection()
-            worker = self.controller.worker
-            if worker is not None:
-                self._threshold, self._margin = f"{worker.binding.threshold:.3f}", f"{worker.binding.review_margin:.3f}"
-            self._notice = ""
-            self.events.append(
-                "Monitoring started",
-                "Unqualified exact-cycle inspection" if worker is not None else "Counting only; no defect detector",
-                record.run_id,
-            )
+            self._commit_camera_start(camera, choice, setup, training_only=training_only)
         except (OSError, ValueError, RuntimeError) as error:
             self._error(f"Run not started: {error}")
         finally:
             self._setup_open = False
+            self._refresh()
+
+    def _commit_camera_start(
+        self, camera: CameraPreview, choice: SetupChoice, setup: StoredRecipe, *, training_only: bool
+    ) -> None:
+        worker_options = {"worker_factory": self._worker_factory} if self._worker_factory is not None else {}
+        record = self.controller.start_camera_run(
+            setup,
+            choice.selection,
+            self._output_root,
+            failure_policy=self._failure_policy,
+            save_cycle_photos=choice.save_cycle_photos and not training_only,
+            **worker_options,
+        )
+        if self.controller.run_output_folder is not None:
+            self.timeline.set_run_folder(self.controller.run_output_folder)
+        if training_only:
+            self._training.record_marker_setup(setup)
+        self._timeline_run_identity = (record.run_id, setup.specimen.name, setup.specimen.family)
+        if not training_only and record.specimen_id != self._specimen:
+            self._specimen = record.specimen_id
+            self.specimenChanged.emit()
+        self._reset_inspection()
+        worker = self.controller.worker
+        if worker is not None:
+            self._threshold, self._margin = f"{worker.binding.threshold:.3f}", f"{worker.binding.review_margin:.3f}"
+        self._notice = ""
+        sync = choice.recipe.synchronization
+        recipe_name = choice.selection[1].name if choice.selection is not None else "Unsaved marker setup"
+        photos = self.controller.cycle_photos
+        if worker is not None:
+            run_mode = "Count and inspect · Unqualified inspection"
+        else:
+            run_mode = "Counting and saving image" if photos is not None else "Counting only"
+        photo_detail = f" · Cycle photos: {photos.folder.name}" if photos is not None else ""
+        exposure_mode, exposure_time = self._camera_capture[2:]
+        exposure = ("Driver setting", "Automatic", f"Manual {CAMERA_EXPOSURE_LABELS[exposure_time]}")[exposure_mode]
+        self.events.append(
+            "Monitoring started",
+            f"Cycle timeout {sync.cycle_timeout_seconds:g} s · {sync.stable_frames} stable frames"
+            f" · Max gap {sync.max_gap_seconds:g} s · Camera {camera.status.index}"
+            f" · {choice.width} × {choice.height}"
+            f" · Exposure {exposure} · {recipe_name} · {run_mode}{photo_detail}",
+            record.run_id,
+        )
+
+    @Slot()
+    def toggleMonitoringPause(self) -> None:
+        """Toggle monitoring without starting a new run or releasing the camera."""
+        if self._setup_open or self._training.capture_active:
+            return
+        camera = self.controller.camera
+        trial = camera.trial if camera is not None else None
+        if trial is None:
+            return
+        paused = not trial.paused
+        if self.controller.set_camera_paused(paused):
+            record = self.controller.run_record
+            self.events.append(
+                "Monitoring paused" if paused else "Monitoring resumed",
+                "Cycles will not be counted while paused" if paused else "Waiting for both marks at the start position",
+                record.run_id if record is not None else "-",
+            )
             self._refresh()
 
     @Slot()
@@ -888,6 +1173,27 @@ class MonitorViewModel(QObject):
                 raise OSError("Desktop could not open the inspection-results folder")
         except OSError as error:
             self._error(f"Results folder unavailable: {error}")
+
+    @Slot()
+    def openCyclePhotos(self) -> None:
+        """Open the current run's full-frame review photos."""
+        photos = self.controller.cycle_photos
+        run_folder = self.controller.run_output_folder
+        if photos is None or run_folder is None:
+            return
+        try:
+            folder = photos.folder.resolve(strict=True)
+            if (
+                folder.parent != run_folder.resolve()
+                or folder.parent.parent != self._output_root.resolve()
+                or not folder.is_dir()
+                or photos.folder.is_symlink()
+            ):
+                raise OSError("Cycle photo folder is outside the results directory")
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                raise OSError("Desktop could not open the cycle photo folder")
+        except OSError as error:
+            self._error(f"Cycle photo folder unavailable: {error}")
 
     @Slot(str)
     def startFixture(self, specimen: str) -> None:
@@ -997,10 +1303,26 @@ class MonitorViewModel(QObject):
     def _consume(self, batch: SourcePoll) -> None:
         run = self.controller.run_record
         run_id = run.run_id if run is not None else "-"
+        identity_run, uut_name, uut_family = self._timeline_run_identity
+        if identity_run != run_id:
+            uut_name = uut_family = ""
         if batch.stopped is not None:
-            self.events.append("Run stopped", batch.stopped.snapshot.reason, run_id, batch.stopped.snapshot.observed)
-            if batch.stopped.snapshot.stop_timed_out:
-                self._notice = batch.stopped.snapshot.reason
+            stopped = batch.stopped.snapshot
+            photos = self.controller.cycle_photos
+            progress = photos.progress() if photos is not None else None
+            photo_detail = (
+                f" · Cycle photos: {progress.saved} saved, {progress.pending} pending, {progress.missed} missed"
+                if progress is not None
+                else ""
+            )
+            self.events.append(
+                "Run stopped",
+                f"{stopped.reason} · {stopped.observed} cycles observed · {stopped.inspected} inspected"
+                f" · {stopped.uninspected} uninspected{photo_detail}",
+                run_id,
+            )
+            if stopped.stop_timed_out:
+                self._notice = stopped.reason
         for update in batch.observations:
             observation = update.event
             if update.error or observation.cycle_started:
@@ -1013,12 +1335,27 @@ class MonitorViewModel(QObject):
                 )
             if update.error:
                 self._notice = update.error
+            elif observation.cycle_started:
+                self._mark_return_warning = ""
+                if observation.missing_return_marks:
+                    marks = ", ".join(f"Mark {number}" for number in observation.missing_return_marks)
+                    self._mark_return_warning = f"Return check not confirmed: {marks}"
+                    self.events.append(
+                        "Return check not confirmed",
+                        marks,
+                        run_id,
+                        observation.observed_cycles,
+                        observation.frame_id,
+                        severity="warning",
+                    )
         for update in batch.inspections.updates:
             result = update.detection.result
             self.timeline.append(
                 dict(
                     run=run_id,
-                    specimen=self._specimen,
+                    specimen=run.specimen_id if run is not None else self._specimen,
+                    uut=uut_name,
+                    family=uut_family,
                     cycle=update.ticket.cycle,
                     frame=update.ticket.frame_id,
                     verdict=update.verdict.value,
@@ -1097,7 +1434,9 @@ class MonitorViewModel(QObject):
             self.timeline.append(
                 dict(
                     run=run_id,
-                    specimen=self._specimen,
+                    specimen=run.specimen_id if run is not None else self._specimen,
+                    uut=uut_name,
+                    family=uut_family,
                     cycle=ticket.cycle,
                     frame=ticket.frame_id,
                     verdict="Uninspected",
@@ -1166,6 +1505,38 @@ class MonitorViewModel(QObject):
         self._training.poll()
         self._setup.observe_calibration(self.controller.last_frame)
         snapshot = self.controller.snapshot()
+        sync = snapshot.synchronization
+        run = snapshot.run.record
+        if (
+            sync is not None
+            and sync.state == SyncState.LOST
+            and run is not None
+            and run.run_id != self._logged_sync_fault_run
+        ):
+            fields = (sync.reason, sync.fault_detail, f"{sync.observed_cycles} cycles observed")
+            detail = " · ".join(filter(None, fields))
+            if sync.camera_timing:
+                detail += "\n\n" + sync.camera_timing
+            self.events.append(
+                "Synchronization lost",
+                detail,
+                run.run_id,
+                sync.observed_cycles,
+                sync.frame_id,
+                severity="warning",
+            )
+            self._logged_sync_fault_run = run.run_id
+        if sync is not None and sync.baseline_ready and run is not None and snapshot.run.segment > 1:
+            recovery = run.run_id, snapshot.run.segment
+            if recovery != self._logged_sync_recovery:
+                self.events.append(
+                    "Synchronization recovered",
+                    "Both start marks confirmed; continuing the same run",
+                    run.run_id,
+                    snapshot.run.observed,
+                    sync.frame_id,
+                )
+                self._logged_sync_recovery = recovery
         state = (
             snapshot.camera.state
             if snapshot.source_mode == "camera" and snapshot.camera is not None

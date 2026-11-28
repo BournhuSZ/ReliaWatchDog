@@ -48,6 +48,8 @@ class StreamLoader(BaseProcessWorker):
             logger.debug(f"Source configuration changed from {self._prev_source_config} to {source_config}")
             if self._video_stream is not None:
                 self._video_stream.release()
+                self._video_stream = None
+            self._prev_source_config = None
             self._video_stream = VideoStreamService.get_video_stream(input_config=source_config)
             self._prev_source_config = copy.deepcopy(source_config)
 
@@ -92,7 +94,7 @@ class StreamLoader(BaseProcessWorker):
                     continue
             except Exception as e:
                 logger.error(f"Error acquiring frame. Details: `{str(e)}`")
-                continue
+                await asyncio.sleep(1)
 
     def teardown(self) -> None:
         if self._video_stream is not None:

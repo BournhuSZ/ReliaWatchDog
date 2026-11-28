@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse, urlunparse
 from uuid import UUID
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
 from pydantic_models.base import BaseIDNameModel, NoRequiredIDs, Pagination
 
@@ -38,6 +38,20 @@ class DisconnectedSourceConfig(BaseSourceConfig):
 class UsbCameraSourceConfig(BaseSourceConfig):
     source_type: Literal[SourceType.USB_CAMERA]
     device_id: int
+    width: Annotated[int, Field(gt=0, le=16384)] | None = None
+    height: Annotated[int, Field(gt=0, le=16384)] | None = None
+    capture_fps: Annotated[int, Field(gt=0, le=1000)] | None = None
+    exposure: Annotated[int, Field(ge=-16, le=0)] | Literal["auto"] | None = Field(
+        default=None,
+        description="Windows exposure mode: null leaves the driver setting alone, 'auto' enables auto-exposure, "
+        "and an integer n requests a manual exposure of 2**n seconds.",
+    )
+
+    @model_validator(mode="after")
+    def validate_resolution(self) -> "UsbCameraSourceConfig":
+        if (self.width is None) != (self.height is None):
+            raise ValueError("Enter both camera width and height, or leave both blank.")
+        return self
 
     model_config = {
         "json_schema_extra": {

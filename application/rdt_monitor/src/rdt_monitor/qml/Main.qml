@@ -13,6 +13,8 @@ ApplicationWindow {
     property int resizableMaximumWidth: 16777215
     property int resizableMaximumHeight: 16777215
     readonly property bool compact: height < 860
+    readonly property bool cameraFocused: cameraFocusAction.checked && !operationsLocked
+    readonly property real inspectionRailWidth: Math.round(Math.max(246, Math.min(296, width * 0.21)))
     visible: true
     width: 1280
     height: 800
@@ -36,7 +38,10 @@ ApplicationWindow {
     palette.disabled.text: appTheme.colors.disabledText
 
     Tokens.Theme { id: appTheme; colors: monitor.themeColors }
-    onClosing: function(event) { event.accepted = !operationsLocked && monitor.requestClose() }
+    onClosing: function(event) {
+        event.accepted = !operationsLocked && monitor.requestClose()
+        if (event.accepted) resultsTimeline.close()
+    }
     Connections { target: monitor; function onCloseReady() { root.close() } }
     Component.onCompleted: setupHeader.focusSpecimen()
 
@@ -48,6 +53,22 @@ ApplicationWindow {
     Action { id: detailsAction; objectName: "detailsAction"; enabled: !root.operationsLocked; text: "Run &details…"; onTriggered: details.open() }
     Action { id: lightAction; objectName: "lightAction"; enabled: !root.operationsLocked; text: "&Light appearance"; checkable: true; checked: monitor.lightMode; onTriggered: monitor.setLightMode(checked) }
     Action { id: settingsAction; objectName: "settingsAction"; enabled: !root.operationsLocked; text: "&Settings…"; onTriggered: settingsPopup.open() }
+    Action {
+        id: cameraFocusAction
+        objectName: "cameraFocusAction"
+        text: checked ? qsTr("Exit camera focus") : qsTr("Focus camera preview")
+        shortcut: "Ctrl+Shift+F"
+        checkable: true
+        enabled: !root.operationsLocked
+    }
+    Action {
+        id: runPanelsAction
+        objectName: "runPanelsAction"
+        text: checked ? qsTr("Hide log and results panels") : qsTr("Show log and results panels")
+        checkable: true
+        checked: true
+        enabled: !root.operationsLocked && !root.cameraFocused
+    }
     Action {
         id: fixedSizeAction
         objectName: "fixedSizeAction"
@@ -97,14 +118,21 @@ ApplicationWindow {
         }
         Menu {
             title: "&Edit"
-            MenuItem { text: "&Specimen ID"; enabled: monitor.status.canEditSpecimen; onTriggered: { setupHeader.focusSpecimen() } }
+            MenuItem {
+                text: "&Specimen ID"
+                enabled: monitor.status.canEditSpecimen
+                onTriggered: {
+                    cameraFocusAction.checked = false
+                    setupHeader.focusSpecimen()
+                }
+            }
             MenuSeparator {}
             MenuItem { action: cameraAction }
         }
         Menu {
             title: "&Camera"
             objectName: "cameraMenu"
-            MenuItem { objectName: "cameraChannelMenuItem"; text: "Select channel… (" + monitor.status.cameraIndex + ")"; onTriggered: cameraSettings.open() }
+            MenuItem { objectName: "cameraChannelMenuItem"; text: qsTr("Camera settings… (%1)").arg(monitor.status.cameraIndex); onTriggered: cameraSettings.open() }
             MenuItem { action: cameraAction }
         }
         Menu {
@@ -115,6 +143,8 @@ ApplicationWindow {
             MenuItem { objectName: "fixedSizeMenuItem"; action: fixedSizeAction }
             MenuSeparator {}
             MenuItem { action: detailsAction }
+            MenuItem { action: cameraFocusAction }
+            MenuItem { action: runPanelsAction }
         }
         Menu {
             objectName: "toolsMenu"
@@ -130,24 +160,37 @@ ApplicationWindow {
         }
     }
 
+    UI.SetupHeader {
+        id: setupHeader
+        objectName: "setupCards"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.margins: 12
+        height: implicitHeight
+        theme: appTheme
+        monitor: root.monitor
+        recipeCommand: loadRecipeAction
+        operationsLocked: root.operationsLocked
+        previewFocused: root.cameraFocused
+        onUnlockRequested: {
+            cameraFocusAction.checked = false
+            root.operationsLocked = false
+            setupHeader.focusSpecimen()
+        }
+    }
+
     ColumnLayout {
         id: workspace
         objectName: "workspace"
         enabled: !root.operationsLocked
-        anchors.fill: parent
+        anchors.top: setupHeader.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
         anchors.margins: 12
+        anchors.topMargin: 8
         spacing: 10
-        UI.SetupHeader {
-            id: setupHeader
-            objectName: "setupCards"
-            Layout.fillWidth: true
-            Layout.preferredHeight: implicitHeight
-            Layout.minimumHeight: implicitHeight
-            Layout.maximumHeight: implicitHeight
-            theme: appTheme
-            monitor: root.monitor
-            recipeCommand: loadRecipeAction
-        }
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -155,31 +198,104 @@ ApplicationWindow {
             UI.Panel {
                 theme: appTheme
                 objectName: "cameraPanel"
+                contentPadding: 7
                 Layout.fillWidth: true
                 Layout.minimumWidth: 320
                 Layout.fillHeight: true
                 ColumnLayout {
                     anchors.fill: parent
-                    spacing: 6
-                    RowLayout {
+                    spacing: 3
+                    Item {
+                        id: cameraHeader
                         objectName: "cameraHeader"
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 28
-                        Layout.minimumHeight: 28
-                        Layout.maximumHeight: 28
-                        spacing: 6
-                        Label { Layout.fillWidth: true; text: "CAMERA PREVIEW · " + monitor.status.sourceLabel; color: appTheme.secondary; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight }
-                        Label { objectName: "cameraChannelLabel"; text: "Camera " + monitor.status.cameraIndex; color: appTheme.secondary; font.pixelSize: 12 }
-                        Rectangle {
-                            objectName: "cameraStatusIcon"
-                            implicitWidth: 10; implicitHeight: 10; radius: 5
-                            color: appTheme.ink(monitor.status.cameraTone)
-                            Accessible.name: "Camera " + monitor.status.cameraLabel
-                            ToolTip.visible: cameraStatusHover.hovered
-                            ToolTip.text: monitor.status.cameraLabel
-                            HoverHandler { id: cameraStatusHover }
+                        implicitHeight: cameraActions.implicitHeight
+                        Layout.maximumHeight: cameraHeader.implicitHeight
+                        Label {
+                            objectName: "cameraPreviewTitle"
+                            anchors.left: parent.left
+                            anchors.right: previewStatus.left
+                            anchors.rightMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: monitor.status.sourceLabel === "No source"
+                                  ? qsTr("Camera preview") : monitor.status.sourceLabel
+                            textFormat: Text.PlainText
+                            color: appTheme.heading
+                            font.pixelSize: 12
+                            font.bold: true
+                            elide: Text.ElideRight
                         }
-                        UI.StatusBadge { theme: appTheme; text: monitor.status.cameraLabel; tone: monitor.status.cameraTone }
+                        RowLayout {
+                            id: previewStatus
+                            anchors.centerIn: parent
+                            width: Math.min(implicitWidth, Math.max(cameraHeader.height,
+                                cameraHeader.width - 2 * (cameraActions.implicitWidth + 6)))
+                            height: cameraHeader.height
+                            spacing: 5
+                            UI.CameraPreviewIndicator {
+                                objectName: "cameraPreviewBadge"
+                                theme: appTheme
+                                Layout.preferredWidth: cameraHeader.height
+                                Layout.fillHeight: true
+                                readonly property var monitorStatus: root.monitor.status
+                                readonly property bool monitoring: monitorStatus.cameraRunActive
+                                    && monitorStatus.cameraState === "Streaming"
+                                    && !monitorStatus.synchronizationLost
+                                    && ["Ready", "Running", "Degraded", "Recovering", "Paused"].includes(monitorStatus.runState)
+                                mode: !monitoring ? "stopped" : monitorStatus.paused ? "paused" : "playing"
+                                statusText: mode === "playing" ? qsTr("Monitoring running")
+                                    : mode === "paused" ? qsTr("Monitoring paused")
+                                    : monitorStatus.cameraState === "Fault" ? qsTr("Camera fault")
+                                    : qsTr("Monitoring stopped")
+                            }
+                            UI.StatusBadge {
+                                objectName: "cameraRunModeBadge"
+                                theme: appTheme
+                                visible: root.monitor.status.cameraRunActive
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Layout.minimumWidth: 0
+                                fontSize: 14
+                                horizontalPadding: 9
+                                text: root.monitor.status.cyclePhotosEnabled ? qsTr("Count + photo") : root.monitor.status.runMode
+                            }
+                        }
+                        RowLayout {
+                            id: cameraActions
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 4
+                            Label {
+                                objectName: "cameraChannelLabel"
+                                visible: cameraHeader.width >= 400
+                                text: qsTr("Camera %1").arg(root.monitor.status.cameraIndex)
+                                color: appTheme.secondary
+                                font.pixelSize: 11
+                            }
+                            UI.IconButton {
+                                objectName: "previewCameraConnectionButton"
+                                theme: appTheme
+                                action: cameraAction
+                                compact: true
+                                glyph: root.monitor.status.cameraConnected ? "cameraOff" : "camera"
+                            }
+                            UI.IconButton {
+                                objectName: "runPanelsButton"
+                                visible: !root.cameraFocused
+                                theme: appTheme
+                                action: runPanelsAction
+                                compact: true
+                                glyph: runPanelsAction.checked ? "collapsePanels" : "expandPanels"
+                            }
+                            UI.IconButton {
+                                objectName: "cameraFocusButton"
+                                theme: appTheme
+                                action: cameraFocusAction
+                                compact: true
+                                highlighted: root.cameraFocused
+                                glyph: root.cameraFocused ? "restorePreview" : "focusPreview"
+                            }
+                        }
                     }
                 Rectangle {
                     Layout.fillWidth: true
@@ -207,20 +323,8 @@ ApplicationWindow {
                                 color: "transparent"
                                 border.width: 2
                                 border.color: appTheme.colors[modelData.role]
-                                Rectangle {
-                                    objectName: "previewRegionLabel"
-                                    width: regionLabel.implicitWidth + 8
-                                    height: 20
-                                    readonly property real imageLeft: (cameraImage.width - cameraImage.paintedWidth) / 2
-                                    readonly property real imageTop: (cameraImage.height - cameraImage.paintedHeight) / 2
-                                    readonly property bool fitsAbove: parent.y - imageTop >= height
-                                    readonly property bool fitsBelow: parent.y + parent.height + height <= imageTop + cameraImage.paintedHeight
-                                    visible: fitsAbove || fitsBelow
-                                    x: Math.max(imageLeft - parent.x, Math.min(0, imageLeft + cameraImage.paintedWidth - parent.x - width))
-                                    y: fitsAbove ? -height : parent.height
-                                    color: appTheme.colors.overlayBackground
-                                    Label { id: regionLabel; anchors.centerIn: parent; text: modelData.label; color: appTheme.colors[modelData.role]; font.pixelSize: 11 }
-                                }
+                                Accessible.role: Accessible.Graphic
+                                Accessible.name: modelData.label
                             }
                         }
                     }
@@ -236,81 +340,109 @@ ApplicationWindow {
                 }
             }
             ColumnLayout {
-                Layout.preferredWidth: 316
-                Layout.minimumWidth: 316
-                Layout.maximumWidth: 316
+                objectName: "inspectionRail"
+                Layout.preferredWidth: root.inspectionRailWidth
+                Layout.minimumWidth: root.inspectionRailWidth
+                Layout.maximumWidth: root.inspectionRailWidth
                 Layout.fillHeight: true
-                spacing: 10
+                spacing: 6
+                UI.RunMessages {
+                    objectName: "runMessageBox"
+                    theme: appTheme
+                    status: root.monitor.status
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: root.compact ? 90 : 152
+                    Layout.minimumHeight: 76
+                    Layout.maximumHeight: Layout.preferredHeight
+                }
                 ScrollView {
                     id: verdictScroll
+                    objectName: "latestInspection"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.preferredHeight: inspectionStatus.implicitHeight
-                    Layout.maximumHeight: inspectionStatus.implicitHeight
+                    Layout.preferredHeight: verdictCard.implicitHeight
+                    Layout.maximumHeight: verdictCard.implicitHeight
                     Layout.minimumHeight: 64
                     contentWidth: availableWidth
                     clip: true
-                    ColumnLayout {
-                        id: inspectionStatus
+                    UI.VerdictCard {
+                        id: verdictCard
                         width: verdictScroll.availableWidth
-                        spacing: 10
-                        Rectangle {
-                            objectName: "inspectionAlert"
-                            visible: !!monitor.status.fault || !!monitor.status.coverageWarning || monitor.status.defects > 0
-                            Layout.fillWidth: true
-                            implicitHeight: alert.implicitHeight + 16
-                            color: monitor.status.defects > 0 ? appTheme.colors.defectSurface : appTheme.colors.reviewSurface
-                            border.color: monitor.status.defects > 0 ? appTheme.colors.defectBorder : appTheme.colors.reviewBorder
-                            radius: 6
-                            Label {
-                                id: alert
-                                anchors.fill: parent
-                                anchors.margins: 8
-                                text: (monitor.status.defects > 0 ? "DEFECT ALARM: " + monitor.status.defects + " (latched)   " : "") + monitor.status.coverageWarning + (monitor.status.coverageWarning && monitor.status.fault ? " · " : "") + monitor.status.fault
-                                wrapMode: Text.WordWrap
-                                color: monitor.status.defects > 0 ? appTheme.colors.defect : appTheme.colors.review
-                                Accessible.name: text
-                            }
-                        }
-                        UI.VerdictCard {
-                            id: verdictCard
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: implicitHeight
-                            theme: appTheme
-                            status: monitor.status
-                            compact: root.compact
-                        }
+                        height: implicitHeight
+                        theme: appTheme
+                        status: root.monitor.status
+                        compact: root.compact
                     }
                 }
-                UI.Panel {
-                    theme: appTheme
-                    title: "Monitoring control"
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: root.compact ? 190 : 212
-                    Layout.minimumHeight: root.compact ? 190 : 212
-                    ColumnLayout {
-                        anchors.fill: parent
-                        spacing: 6
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Label { Layout.fillWidth: true; text: "Visually observed cycles"; wrapMode: Text.WordWrap; color: appTheme.secondary; font.pixelSize: 12 }
-                            Label { objectName: "observedCount"; text: monitor.status.observed; color: appTheme.heading; font.pixelSize: root.compact ? 28 : 34; font.bold: true }
-                        }
-                        Label { text: "Inspected " + monitor.status.inspected + "  |  Uninspected " + monitor.status.uninspected + "  |  Pending " + monitor.status.pending; font.pixelSize: 11; color: appTheme.secondary }
-                        Label { objectName: "synchronizationProgress"; Layout.fillWidth: true; text: monitor.status.synchronization + (monitor.status.markerStableFrames > 0 ? " · " + monitor.status.markerStableFrames + " stable frames required per marker state" : ""); wrapMode: Text.WordWrap; font.pixelSize: 11; color: appTheme.secondary; Accessible.name: text }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            UI.ActionButton { objectName: "startInspectionButton"; theme: appTheme; kind: "start"; Layout.fillWidth: true; text: monitor.status.restart ? "Restart" : "Start"; enabled: monitor.status.canStart; onClicked: monitor.startInspection() }
-                            UI.ActionButton { objectName: "stopMonitoringButton"; theme: appTheme; kind: "stop"; Layout.fillWidth: true; text: "Stop"; enabled: monitor.status.canStop; onClicked: monitor.stopMonitoring() }
+                    uniformCellSizes: true
+                    spacing: 6
+                    UI.IconButton {
+                        objectName: "startInspectionButton"
+                        theme: appTheme
+                        kind: "start"
+                        showLabel: true
+                        Layout.fillWidth: true
+                        horizontalPadding: 3
+                        font.pixelSize: 12
+                        text: root.monitor.status.showContinue ? qsTr("Continue") : qsTr("Start")
+                        glyph: "play"
+                        enabled: root.monitor.status.showContinue ? root.monitor.status.canContinue : root.monitor.status.canStart
+                        onClicked: {
+                            if (root.monitor.status.showContinue)
+                                root.monitor.continueInspection()
+                            else
+                                root.monitor.startInspection()
                         }
                     }
+                    UI.IconButton {
+                        objectName: "pauseMonitoringButton"
+                        Layout.fillWidth: true
+                        theme: appTheme
+                        showLabel: true
+                        horizontalPadding: 3
+                        font.pixelSize: 12
+                        text: root.monitor.status.paused ? qsTr("Resume") : qsTr("Pause")
+                        glyph: root.monitor.status.paused ? "play" : "pause"
+                        enabled: root.monitor.status.canPause
+                        onClicked: root.monitor.toggleMonitoringPause()
+                    }
+                    UI.IconButton {
+                        objectName: "stopMonitoringButton"
+                        theme: appTheme
+                        kind: "stop"
+                        showLabel: true
+                        Layout.fillWidth: true
+                        horizontalPadding: 3
+                        font.pixelSize: 12
+                        text: qsTr("Stop")
+                        glyph: "stop"
+                        enabled: root.monitor.status.canStop
+                        onClicked: root.monitor.stopMonitoring()
+                    }
+                }
+                UI.IconButton {
+                    objectName: "showResultsTimeline"
+                    Layout.fillWidth: true
+                    theme: appTheme
+                    text: qsTr("Report/Timeline")
+                    glyph: "timeline"
+                    showLabel: true
+                    compact: true
+                    enabled: !root.operationsLocked
+                    onClicked: resultsTimeline.open()
                 }
                 Item { Layout.fillHeight: true }
             }
         }
         RowLayout {
+            id: runPanels
+            objectName: "runPanels"
+            readonly property int panelHeight: root.compact ? 110 : 124
+            visible: runPanelsAction.checked && !root.cameraFocused
             Layout.fillWidth: true
-            Layout.preferredHeight: root.compact ? 110 : 164
+            Layout.preferredHeight: panelHeight
             Layout.minimumHeight: 88
             Layout.maximumHeight: Layout.preferredHeight
             spacing: appTheme.gap
@@ -334,7 +466,6 @@ ApplicationWindow {
                         TabButton { objectName: "eventLogTab"; text: "Event log"; font.pixelSize: 12; Accessible.name: "Event log, session only" }
                         TabButton { objectName: "resultLogTab"; text: "Detection results"; font.pixelSize: 12; Accessible.name: "Detection results, session only" }
                     }
-                    UI.ActionButton { objectName: "showResultsTimeline"; theme: appTheme; text: "Timeline"; enabled: !root.operationsLocked; onClicked: resultsTimeline.open() }
                     }
                     ListView {
                         objectName: "eventLog"
@@ -344,76 +475,44 @@ ApplicationWindow {
                         model: logTabs.currentIndex === 0 ? monitor.eventModel : monitor.resultModel
                         ScrollBar.vertical: ScrollBar {}
                         Label { anchors.centerIn: parent; visible: parent.count === 0; text: logTabs.currentIndex === 0 ? "No events yet" : "No detection results yet"; color: appTheme.secondary; font.pixelSize: 12 }
-                        delegate: RowLayout {
-                            id: eventRow
-                            required property string timestamp
-                            required property string message
-                            required property string detail
-                            required property int cycle
-                            required property int frameId
-                            required property string severity
-                            width: ListView.view.width
-                            height: 26
-                            spacing: 8
-                            Rectangle { width: 3; height: 15; color: severity === "error" ? appTheme.colors.defect : severity === "warning" ? appTheme.colors.review : appTheme.border }
-                            Label { text: timestamp; color: appTheme.secondary; font.pixelSize: 11; Layout.preferredWidth: eventRow.width < 420 ? 70 : 85; elide: Text.ElideRight }
-                            Label { text: cycle > 0 ? "Cycle " + cycle : "—"; color: appTheme.secondary; font.pixelSize: 11; Layout.preferredWidth: 65; elide: Text.ElideRight }
-                            Label { text: message; color: appTheme.text; font.pixelSize: 12; Layout.preferredWidth: eventRow.width < 420 ? 90 : 135; elide: Text.ElideRight }
-                            Label { text: detail; color: appTheme.secondary; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight; ToolTip.visible: eventHover.hovered; ToolTip.text: detail + (frameId >= 0 ? " · Frame " + frameId : ""); HoverHandler { id: eventHover } }
+                        delegate: UI.EventLogRow {
+                            theme: appTheme
+                            onDetailsRequested: (heading, description) => {
+                                eventLogDetails.heading = heading
+                                eventLogDetails.description = description
+                                eventLogDetails.open()
+                            }
                         }
                         onCountChanged: positionViewAtEnd()
                     }
                 }
             }
-            UI.RunSummary {
-                objectName: "runSummary"
-                theme: appTheme
-                status: monitor.status
-                Layout.preferredWidth: 300
-                Layout.minimumWidth: 300
-                Layout.maximumWidth: 300
-                Layout.fillHeight: true
-            }
-            UI.Panel {
-                objectName: "roiPanel"
-                theme: appTheme
-                title: monitor.status.resultCycle ? "Inspection ROI · Cycle " + monitor.status.resultCycle : "Latest inspection ROI"
-                Layout.preferredWidth: 316
-                Layout.fillHeight: true
-                RowLayout {
-                    anchors.fill: parent
-                    spacing: 8
-                    Image { objectName: "inspectionRoi"; Layout.fillWidth: true; Layout.fillHeight: true; source: monitor.roiSource; fillMode: Image.PreserveAspectFit; cache: false; Accessible.role: Accessible.Graphic; Accessible.name: monitor.status.resultCycle ? "Inspected ROI for cycle " + monitor.status.resultCycle : "No completed inspection ROI" }
-                    Label { visible: !monitor.roiSource; Layout.fillWidth: true; text: monitor.status.resultCycle ? "Cycle " + monitor.status.resultCycle + " · ROI unavailable" : "No completed inspection"; color: appTheme.secondary; wrapMode: Text.WordWrap; font.pixelSize: 12 }
-                    Switch { text: "Map"; checked: monitor.overlayEnabled; enabled: !!monitor.roiSource; onToggled: monitor.setOverlayEnabled(checked); Accessible.name: "Show heatmap on the exact inspected ROI" }
-                }
-            }
         }
     }
-    Switch {
-        id: guiLock
-        objectName: "guiLockSwitch"
-        x: workspace.x + setupHeader.x + setupHeader.lockX
-        y: workspace.y + setupHeader.y + setupHeader.lockY
-        width: 112
-        height: 32
-        font.pixelSize: 12
-        text: "Lock GUI"
-        checked: root.operationsLocked
-        Accessible.name: "Lock GUI operations"
-        ToolTip.visible: hovered
-        ToolTip.text: root.operationsLocked ? "Switch off Lock GUI to enable commands. Monitoring continues while locked." : "Disable all GUI operations, including Stop, until switched off"
-        onToggled: {
-            root.operationsLocked = checked
-            guiLock.forceActiveFocus(Qt.TabFocusReason)
-        }
+    Item {
+        id: focusRoiSlot
+        visible: root.cameraFocused && runPanelsAction.checked
+        anchors.right: workspace.right
+        anchors.bottom: workspace.bottom
+        anchors.bottomMargin: setupHeader.normalHeight - setupHeader.height
+        width: root.inspectionRailWidth
+        height: runPanels.panelHeight
+    }
+    UI.InspectionRoiCard {
+        objectName: "roiPanel"
+        parent: root.cameraFocused ? focusRoiSlot : runPanels
+        anchors.fill: parent === focusRoiSlot ? focusRoiSlot : undefined
+        theme: appTheme
+        monitor: root.monitor
+        Layout.preferredWidth: root.inspectionRailWidth
+        Layout.fillHeight: true
+        enabled: workspace.enabled
     }
     UI.ResultTimeline {
         id: resultsTimeline
         objectName: "resultsTimeline"
         theme: appTheme; monitor: root.monitor
-        width: Math.min(root.width - 24, 1050); height: Math.min(root.height - 24, 700)
-        x: (root.width - width) / 2; y: (root.height - height) / 2
+        exportEnabled: !root.operationsLocked
     }
     UI.RecipeManager {
         id: recipeManager
@@ -426,32 +525,15 @@ ApplicationWindow {
         monitor: root.monitor
         enabled: !root.operationsLocked
     }
-    Popup {
+    UI.EventLogDetails { id: eventLogDetails; theme: appTheme }
+    UI.CameraSettings {
         id: cameraSettings
-        objectName: "cameraSettings"
+        theme: appTheme
+        monitor: root.monitor
+        connectionAction: cameraAction
         enabled: !root.operationsLocked
         x: Math.max(12, (root.width - width) / 2); y: 80
-        width: Math.min(340, root.width - 24)
-        height: cameraSettingsContent.implicitHeight + 32
-        padding: 16; focus: true
-        background: Rectangle { color: appTheme.surface; border.color: appTheme.border; radius: appTheme.radius }
-        contentItem: ColumnLayout {
-            id: cameraSettingsContent
-            spacing: 12
-            Label { text: "Camera channel"; color: appTheme.heading; font.bold: true; font.pixelSize: 18 }
-            SpinBox {
-                objectName: "cameraIndex"; Layout.fillWidth: true
-                from: 0; to: 16; value: monitor.status.cameraIndex
-                enabled: monitor.status.canConnect
-                Accessible.name: "Camera channel"
-                onValueModified: monitor.selectCameraIndex(value)
-            }
-            Label { Layout.fillWidth: true; text: monitor.status.cameraConnected ? "Disconnect the camera to change its channel." : "Remembered on this computer for the next startup."; color: appTheme.secondary; wrapMode: Text.WordWrap }
-            RowLayout {
-                UI.ActionButton { objectName: "cameraConnectionButton"; theme: appTheme; action: cameraAction }
-                UI.ActionButton { theme: appTheme; text: "Close"; onClicked: cameraSettings.close() }
-            }
-        }
+        width: Math.min(440, root.width - 24)
     }
     Popup {
         id: settingsPopup
@@ -479,8 +561,24 @@ ApplicationWindow {
                 }
                 Switch { objectName: "settingsLightSwitch"; text: "Light appearance"; checked: monitor.lightMode; onToggled: monitor.setLightMode(checked) }
                 Switch { objectName: "settingsMapSwitch"; text: "Show anomaly map on inspected ROI"; checked: monitor.overlayEnabled; onToggled: monitor.setOverlayEnabled(checked) }
-                Switch { objectName: "settingsLockSwitch"; text: "Lock GUI"; checked: root.operationsLocked; onToggled: { settingsPopup.close(); root.operationsLocked = checked; guiLock.forceActiveFocus(Qt.TabFocusReason) } }
-                Label { Layout.fillWidth: true; text: "Lock GUI blocks all operations, including Stop and closing. Switch it off to operate again. Monitoring continues while locked."; color: appTheme.secondary; wrapMode: Text.WordWrap; font.pixelSize: 12 }
+                Label {
+                    objectName: "settingsUser"
+                    Layout.fillWidth: true
+                    text: qsTr("Windows user · %1").arg(root.monitor.sessionUser)
+                    color: appTheme.secondary
+                    elide: Text.ElideRight
+                }
+                Switch {
+                    objectName: "settingsLockSwitch"
+                    text: "Lock GUI"
+                    checked: root.operationsLocked
+                    onToggled: {
+                        settingsPopup.close()
+                        root.operationsLocked = checked
+                        setupHeader.focusLock()
+                    }
+                }
+                Label { Layout.fillWidth: true; text: qsTr("Lock GUI blocks all operations, including Stop and closing. Use Unlock GUI beneath the run-status light to resume control."); color: appTheme.secondary; wrapMode: Text.WordWrap; font.pixelSize: 12 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: appTheme.border }
                 Label { text: "Failure response"; color: appTheme.heading; font.bold: true; font.pixelSize: 15 }
                 Label { Layout.fillWidth: true; text: "Apply after this many saved defect results. Changes apply to the next run."; color: appTheme.secondary; wrapMode: Text.WordWrap; font.pixelSize: 12 }
@@ -533,6 +631,7 @@ ApplicationWindow {
         id: collectionTraining
         theme: appTheme
         collection: monitor.collection
+        recipeLibrary: monitor.recipeLibrary
         x: 12; y: 12
         width: root.width - 24
         height: root.contentItem.height - 24
@@ -579,6 +678,24 @@ ApplicationWindow {
             spacing: 10
             Label { text: "RUN DETAILS"; color: appTheme.heading; font.bold: true }
             Label { Layout.fillWidth: true; text: "Run: " + monitor.status.runId + "\nSpecimen: " + monitor.status.runSpecimen + "\nRecipe: " + monitor.status.runRecipe; wrapMode: Text.WrapAnywhere; color: appTheme.text }
+            Label { visible: !!root.monitor.status.runMode; text: qsTr("Mode: %1").arg(root.monitor.status.runMode); color: appTheme.text }
+            Label {
+                visible: root.monitor.status.cyclePhotosEnabled
+                Layout.fillWidth: true
+                text: qsTr("Cycle photos: %1 saved · %2 pending · %3 missed")
+                    .arg(root.monitor.status.cyclePhotosSaved)
+                    .arg(root.monitor.status.cyclePhotosPending)
+                    .arg(root.monitor.status.cyclePhotosMissed)
+                wrapMode: Text.WordWrap
+                color: appTheme.text
+            }
+            UI.ActionButton {
+                objectName: "openCyclePhotos"
+                visible: root.monitor.status.cyclePhotosEnabled
+                theme: appTheme
+                text: qsTr("Open cycle photos")
+                onClicked: root.monitor.openCyclePhotos()
+            }
             Label { Layout.fillWidth: true; text: monitor.status.synchronization; wrapMode: Text.WordWrap; color: appTheme.secondary }
             Label { text: "Threshold " + monitor.status.threshold + "  |  Review margin " + monitor.status.reviewMargin; color: appTheme.secondary }
             Label { Layout.fillWidth: true; text: "Evidence: " + monitor.status.evidence + "\n" + monitor.status.evidenceDetail; wrapMode: Text.WrapAnywhere; color: appTheme.secondary }

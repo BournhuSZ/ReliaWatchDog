@@ -68,6 +68,8 @@ class Observation:
     marker: MarkerState
     position_valid: bool
     position_marker: MarkerState | None = None
+    checkpoints: tuple[MarkerState, ...] = ()
+    return_checks: tuple[tuple[int, MarkerState], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,8 @@ class SyncResult:
         cycle_started (bool): Compatibility event flag emitted when a full cycle completes.
         inspection_ready (bool): Whether both marks have returned for this completed cycle.
         reason (str): Operator-readable explanation, including a fault cause if present.
+        fault_detail (str): Captured context for a synchronization fault.
+        camera_timing (str): Two-frame camera diagnostic for the event log.
     """
 
     frame_id: int
@@ -91,6 +95,11 @@ class SyncResult:
     cycle_started: bool = False
     inspection_ready: bool = False
     reason: str = ""
+    fault_detail: str = ""
+    camera_timing: str = ""
+    missing_return_marks: tuple[int, ...] = ()
+    recoverable: bool = False
+    baseline_ready: bool = False
 
 
 @dataclass(frozen=True)

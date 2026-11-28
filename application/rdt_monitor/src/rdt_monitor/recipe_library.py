@@ -93,9 +93,9 @@ class RecipeLibrary(QObject):
     @Property("QVariantMap", notify=changed)
     def status(self) -> dict[str, object]:
         """Return grouped, selection-aware metadata for the catalog."""
-        families = sorted({row["family"] for row in self._entries}, key=str.casefold)
+        families = self._choices(self._entries, "family")
         rows = [row for row in self._entries if row["family"] == self._family]
-        uuts = sorted({row["uut"] for row in rows}, key=str.casefold)
+        uuts = self._choices(rows, "uut")
         revisions = [row for row in rows if row["uut"] == self._uut]
         selected = next((row for row in revisions if row["path"] == self._selected), None)
         return dict(
@@ -113,6 +113,10 @@ class RecipeLibrary(QObject):
             canRestore=bool(self._trash_batches()),
             truncated=self._truncated,
         )
+
+    @staticmethod
+    def _choices(rows: list[dict], key: str) -> list[str]:
+        return sorted({row[key] for row in rows}, key=lambda name: (name.casefold(), name))
 
     @Slot()
     def refresh(self) -> None:
@@ -180,7 +184,7 @@ class RecipeLibrary(QObject):
         if invalid:
             self._message += ("  " if self._message else "") + f"{invalid} invalid or unreadable JSON file(s) skipped."
         self._entries = entries
-        self._family = self._uut = self._selected = ""
+        self._select_family(next(iter(self._choices(entries, "family")), ""))
         self.changed.emit()
 
     def _trash_batches(self) -> list[Path]:
@@ -432,21 +436,38 @@ class RecipeLibrary(QObject):
 
     @Slot(str)
     def selectFamily(self, family: str) -> None:
-        """Select one family and clear dependent selections."""
-        self._family, self._uut, self._selected = family, "", ""
+        """Select a family and preview its first UUT's first revision."""
+        if not any(row["family"] == family for row in self._entries):
+            return
+        self._select_family(family)
         self.changed.emit()
+
+    def _select_family(self, family: str) -> None:
+        self._family = family
+        rows = [row for row in self._entries if row["family"] == family]
+        self._select_uut(next(iter(self._choices(rows, "uut")), ""))
 
     @Slot(str)
     def selectUut(self, uut: str) -> None:
-        """Select one UUT and clear the recipe revision selection."""
-        self._uut, self._selected = uut, ""
+        """Select a UUT and preview its first revision."""
+        if not any(row["family"] == self._family and row["uut"] == uut for row in self._entries):
+            return
+        self._select_uut(uut)
         self.changed.emit()
+
+    def _select_uut(self, uut: str) -> None:
+        self._uut = uut
+        self._selected = next(
+            (row["path"] for row in self._entries if row["family"] == self._family and row["uut"] == uut),
+            "",
+        )
 
     @Slot(str)
     def selectRecipe(self, path: str) -> None:
-        """Select only a recipe present in the current family and UUT."""
+        """Select only a visible revision in the current family."""
         if any(
-            row["path"] == path and row["family"] == self._family and row["uut"] == self._uut for row in self._entries
+            row["path"] == path and row["family"] == self._family and row["uut"] == self._uut
+            for row in self._entries
         ):
             self._selected = path
             self.changed.emit()

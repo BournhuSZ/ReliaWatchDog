@@ -3,6 +3,8 @@
 
 """Automatic or operator-declared cycle collection, never automatic normal labels or training."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -14,7 +16,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 import cv2
@@ -22,6 +24,12 @@ import numpy as np
 
 from rdt_monitor.domain import SyncResult, SyncState
 from rdt_monitor.replay import Image, Region
+
+if TYPE_CHECKING:
+    from rdt_monitor.recipes import StoredRecipe
+
+MIN_COLLECTION_SAMPLES = 20
+MAX_COLLECTION_SAMPLES = 100
 
 
 def local_file(root: Path, name: str) -> Path:
@@ -77,7 +85,7 @@ class CollectionSettings:
         region (Region): Independent specimen training ROI.
         width (int): Required source width.
         height (int): Required source height.
-        target (int): Number of distinct cycle snapshots, from 20 to 30.
+        target (int): Number of distinct cycle snapshots, from 20 to 100.
         cycle_mode (Literal["auto", "manual"]): Marker detection or operator-declared cycles.
     """
 
@@ -102,10 +110,12 @@ class CollectionSettings:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("Collection dimensions and count must be integers")
         if (
-            not 20 <= self.target <= 30
+            not MIN_COLLECTION_SAMPLES <= self.target <= MAX_COLLECTION_SAMPLES
             or not 1 <= min(self.width, self.height) <= max(self.width, self.height) <= 65535
         ):
-            raise ValueError("Collect 20-30 images with valid source dimensions")
+            raise ValueError(
+                f"Collect {MIN_COLLECTION_SAMPLES}–{MAX_COLLECTION_SAMPLES} images with valid source dimensions"
+            )
         if not isinstance(self.region, Region):
             raise ValueError("Collection requires a valid specimen ROI")
 
@@ -164,6 +174,7 @@ class CollectionDocument:
         reason (str): Persistent collection failure or stop reason.
         confirmed_at (str | None): Explicit user confirmation time, not authentication.
         schema_version (int): Supported metadata schema.
+        marker_setup (StoredRecipe | None): Confirmed marker snapshot at collection start.
     """
 
     session_id: str
@@ -173,21 +184,25 @@ class CollectionDocument:
     reason: str = ""
     confirmed_at: str | None = None
     schema_version: int = 1
+    marker_setup: StoredRecipe | None = None
 
 
-def save_document(folder: Path, document: CollectionDocument) -> None:
+def save_document(folder: Path, document: CollectionDocument, *, filename: str = "collection.json") -> None:
     """Persist complete candidate metadata atomically.
 
     Args:
         folder (Path): Selected/generated session directory.
         document (CollectionDocument): Current collection state.
+        filename (str): Confined manifest filename in the collection folder.
     """
     payload = asdict(document)
+    if document.schema_version < 3:
+        payload.pop("marker_setup")
     if document.schema_version == 1:
         for record in payload["records"]:
             record.pop("region", None)
     encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
-    atomic_bytes(local_file(folder, "collection.json"), encoded)
+    atomic_bytes(local_file(folder, filename), encoded)
 
 
 def metadata_digest(path: Path) -> str:
@@ -232,8 +247,20 @@ def load_document(path: Path, expected_sha256: str | None = None) -> CollectionD
         raise ValueError("Collection metadata changed after review; reload and review again")
     try:
         raw = json.loads(encoded)
-        if not isinstance(raw, dict) or set(raw) != {field.name for field in fields(CollectionDocument)}:
+        if not isinstance(raw, dict):
             raise ValueError("Unsupported collection metadata fields")
+        version = raw.get("schema_version")
+        if type(version) is not int or version not in (1, 2, 3):
+            raise ValueError("Unsupported collection schema")
+        required = {field.name for field in fields(CollectionDocument)}
+        if version < 3:
+            required.remove("marker_setup")
+        if set(raw) != required:
+            raise ValueError("Unsupported collection metadata fields")
+        if version == 3:
+            from rdt_monitor.recipes import parse_confirmed_marker_setup
+
+            raw["marker_setup"] = parse_confirmed_marker_setup(raw["marker_setup"])
         settings = raw["settings"]
         if not isinstance(settings, dict) or not isinstance(settings.get("region"), dict):
             raise ValueError("Invalid collection settings")
@@ -242,15 +269,12 @@ def load_document(path: Path, expected_sha256: str | None = None) -> CollectionD
         records = raw["records"]
         if not isinstance(records, list) or len(records) > raw["settings"].target:
             raise ValueError("Invalid collection record count")
-        version = raw.get("schema_version")
-        if type(version) is not int or version not in (1, 2):
-            raise ValueError("Unsupported collection schema")
         parsed_records = []
         for record in records:
             if not isinstance(record, dict):
                 raise ValueError("Invalid collection record")
             region = record.get("region")
-            if version == 2:
+            if version >= 2:
                 if not isinstance(region, dict):
                     raise ValueError("Collection sample ROI is missing")
                 record["region"] = Region(**region)
@@ -300,13 +324,23 @@ class CandidateCollection:
         parent (Path): Explicit output directory; specimen IDs never determine paths.
         settings (CollectionSettings): Locked source, synchronization and initial ROI settings.
         capacity (int): Maximum queued snapshots before collection fails visibly.
+        marker_setup (StoredRecipe | None): Markers explicitly confirmed before capture.
     """
 
-    def __init__(self, parent: Path, settings: CollectionSettings, capacity: int = 4) -> None:
+    def __init__(
+        self, parent: Path, settings: CollectionSettings, capacity: int = 4, *, marker_setup: StoredRecipe | None = None
+    ) -> None:
         if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 32:
             raise ValueError("Collection queue capacity must be an integer from 1 to 32")
         self.folder = parent.resolve() / f"collection-{uuid4().hex}"
-        self._document = CollectionDocument(self.folder.name.removeprefix("collection-"), settings, schema_version=2)
+        if marker_setup is not None and marker_setup.detector is not None:
+            raise ValueError("Confirmed collection markers cannot contain a detector")
+        self._document = CollectionDocument(
+            self.folder.name.removeprefix("collection-"),
+            settings,
+            schema_version=3 if marker_setup is not None else 2,
+            marker_setup=marker_setup,
+        )
         self._region = settings.region
         self._queue: Queue[tuple[Image, int, int, float, str, Region] | None] = Queue(maxsize=capacity)
         self._lock = Lock()

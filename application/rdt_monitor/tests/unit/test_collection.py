@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import sys
-from dataclasses import asdict, replace
+from dataclasses import replace
 from types import SimpleNamespace
 
 import cv2
@@ -172,7 +172,7 @@ def test_manual_collection_saves_only_explicit_distinct_frames_and_persists_mode
 def test_legacy_collection_defaults_to_automatic_cycle_mode(tmp_path):
     writer = collect(tmp_path)
     path = writer.folder / "collection.json"
-    raw = asdict(writer.document)
+    raw = json.loads(path.read_text(encoding="utf-8"))
     del raw["settings"]["cycle_mode"]
     path.write_text(json.dumps(raw), encoding="utf-8")
     assert load_document(path).settings.cycle_mode == "auto"
@@ -222,12 +222,13 @@ def test_collection_rejects_out_of_root_paths(tmp_path, filename):
 def test_untrusted_metadata_cannot_invent_confirmation_or_image_paths(tmp_path):
     writer = collect(tmp_path)
     path = writer.folder / "collection.json"
-    raw = asdict(writer.document)
+    original = path.read_text(encoding="utf-8")
+    raw = json.loads(original)
     raw["state"] = "Confirmed normal"
     path.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="confirmation"):
         load_document(path)
-    raw = asdict(writer.document)
+    raw = json.loads(original)
     raw["records"][0]["source_file"] = "../escape.png"
     path.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="filename"):

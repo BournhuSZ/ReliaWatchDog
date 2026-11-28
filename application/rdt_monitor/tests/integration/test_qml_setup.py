@@ -337,7 +337,7 @@ def test_real_qml_modal_confirmation_commits_only_after_explicit_valid_choice(se
         if action == "accept":
             assert vm.controller.run_record.specimen_id == "ACTUAL-003"
             assert vm.specimenId == "ACTUAL-003" and camera.trial is not None
-            assert list((session.root / "results").glob("run-*-setup.json"))
+            assert list((session.root / "results").glob("run-*/run-*-setup.json"))
         else:
             assert vm.controller.run_record is None and camera.trial is None
             if action != "cancel":

@@ -51,6 +51,10 @@ def test_start_mark_alone_cannot_count_a_bending_cycle(tracker):
     returned = feed(tracker, [MarkerState.PRESENT] * 2, start=4, position=True)
     assert returned[-1].observed_cycles == 0
     assert not returned[-1].inspection_ready
+    expired = feed(tracker, [MarkerState.PRESENT] * 33, start=6)[-1]
+    assert expired.state == SyncState.LOST
+    assert "since first detected departure, limit 3 s" in expired.fault_detail
+    assert "Position present (departure not confirmed)" in expired.fault_detail
 
 
 def test_startup_absence_then_visibility_is_not_an_observed_full_cycle(tracker):
@@ -100,21 +104,27 @@ def test_inspection_waits_for_visual_position_and_emits_once(tracker):
 
 
 @pytest.mark.parametrize(
-    "observation, reason",
+    "observation, reason, detail",
     [
-        (Observation(3, 0.2, MarkerState.PRESENT, True), "coverage gap"),
-        (Observation(2, 1.0, MarkerState.PRESENT, True), "timing gap"),
-        (Observation(2, 0.1, MarkerState.PRESENT, True), "nonmonotonic"),
-        (Observation(2, nan, MarkerState.PRESENT, True), "Invalid"),
+        (Observation(3, 0.2, MarkerState.PRESENT, True), "coverage gap", ""),
+        (
+            Observation(2, 1.0, MarkerState.PRESENT, True),
+            "timing gap",
+            "Frame 1 → 2 · Interval 900.000 ms · Limit 500 ms",
+        ),
+        (Observation(2, 0.1, MarkerState.PRESENT, True), "nonmonotonic", "Frame 1 → 2 · Interval 0.000 ms"),
+        (Observation(2, nan, MarkerState.PRESENT, True), "Invalid", ""),
     ],
 )
-def test_coverage_fault_latches_until_new_run(tracker, observation, reason):
+def test_coverage_fault_latches_until_new_run(tracker, observation, reason, detail):
     feed(tracker, [MarkerState.ABSENT] * 2)
     result = tracker.observe(observation)
     assert result.state == SyncState.LOST
     assert reason in result.reason
+    assert result.fault_detail == detail
     assert not result.inspection_ready and not result.cycle_started
-    assert tracker.observe(Observation(4, 1.1, MarkerState.ABSENT, True)).state == SyncState.LOST
+    next_result = tracker.observe(Observation(4, 1.1, MarkerState.ABSENT, True))
+    assert next_result.state == SyncState.LOST and next_result.fault_detail == detail
 
 
 def test_overdue_marker_faults(tracker):

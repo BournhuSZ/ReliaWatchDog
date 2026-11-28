@@ -45,7 +45,7 @@ class LiveInspection:
     Args:
         binding (RecipeDetector): Frozen model hashes, ROI, threshold and review margin.
         recipe_path (Path): Selected recipe location.
-        folder (Path): New unique evidence directory for this run.
+        folder (Path): Unique output directory for this run.
         loader (Callable[[Path], Predictor]): Model loader; injectable for offline tests.
         capacity (int): Queued frames, excluding the one in inference.
         budget_bytes (int): Per-run evidence ceiling; exhaustion fails visibly.
@@ -245,7 +245,12 @@ class LiveInspection:
             ):
                 raise ValueError("Live evidence directory escapes the selected results root")
             root.mkdir(parents=True, exist_ok=True)
-            self.folder.mkdir(parents=True, exist_ok=False)
+            setup_in_run_folder = (
+                self.setup_path is not None
+                and self.setup_path.parent == self.folder
+                and self.setup_path.name == f"{self.folder.name}-setup.json"
+            )
+            self.folder.mkdir(parents=True, exist_ok=setup_in_run_folder)
             self._storage_ready = True
         except (OSError, ValueError) as error:
             self.failure = f"Live evidence unavailable: {error}"

@@ -4,6 +4,7 @@
 """Explicit run transitions and bounded cycle accounting, independent of Qt."""
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
 
@@ -108,6 +109,7 @@ class RunSnapshot:
         passed (int): Evidence-backed completed outcomes with no defect detected.
         failed (int): Evidence-backed completed defect outcomes, separate from the alarm.
         reviewed (int): Evidence-backed completed outcomes requiring review.
+        last_inspected_at (datetime | None): UTC time of the latest evidence-backed completion.
     """
 
     record: RunRecord | None
@@ -125,6 +127,7 @@ class RunSnapshot:
     passed: int = 0
     failed: int = 0
     reviewed: int = 0
+    last_inspected_at: datetime | None = None
 
 
 class RunLifecycle:
@@ -162,6 +165,7 @@ class RunLifecycle:
         self._uninspected = 0
         self._defects = 0
         self._passed = self._failed = self._reviewed = 0
+        self._last_inspected_at: datetime | None = None
         self._gaps = 0
         self._pending: dict[int, CycleTicket] = {}
         self._deadline: float | None = None
@@ -186,6 +190,7 @@ class RunLifecycle:
             self._passed,
             self._failed,
             self._reviewed,
+            self._last_inspected_at,
         )
 
     def start(self, record: RunRecord, *, mode: RunMode, readiness: Readiness) -> None:
@@ -221,6 +226,7 @@ class RunLifecycle:
         self._last_timestamp = -1.0
         self._observed = self._inspected = self._uninspected = self._defects = self._gaps = 0
         self._passed = self._failed = self._reviewed = 0
+        self._last_inspected_at = None
         self._pending.clear()
         self._deadline = None
         self._stop_timed_out = False
@@ -306,6 +312,7 @@ class RunLifecycle:
                 self.coverage_lost("Inspection or required evidence unavailable")
         else:
             self._inspected += 1
+            self._last_inspected_at = datetime.now(UTC)
             if outcome == InspectionOutcome.NO_DEFECT:
                 self._passed += 1
             elif outcome == InspectionOutcome.DEFECT:
@@ -351,6 +358,15 @@ class RunLifecycle:
         self._last_frame, self._last_timestamp = -1, -1.0
         self._state = RunState.RECOVERING
         self._reason = "Waiting for a fresh complete cycle after coverage gap"
+
+    def recover_live_camera(self) -> None:
+        """Start a coverage segment on the same unqualified camera and numbering."""
+        if self._mode == RunMode.INSPECTION or self._state != RunState.DEGRADED or self._pending:
+            raise RuntimeError("The live run is not ready to continue")
+        self._segment += 1
+        self._segment_cycle = self._observed
+        self._state = RunState.RECOVERING
+        self._reason = "Waiting for both marks after a coverage gap"
 
     def request_stop(self, now: float) -> None:
         """Stop intake immediately, allowing already accepted jobs to finalize.

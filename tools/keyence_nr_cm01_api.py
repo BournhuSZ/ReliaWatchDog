@@ -13,8 +13,9 @@ Run ``python keyence_nr_cm01_api.py --camera 0`` for a live preview.
 """
 
 import argparse
+from math import isclose, isfinite
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import cv2
 import numpy as np
@@ -27,30 +28,91 @@ class KeyenceNRCM01Camera:
     unsupported backends are released before trying the next backend.
     """
 
-    def __init__(self, camera_index: int = 0):
+    def __init__(
+        self,
+        camera_index: int = 0,
+        *,
+        resolution: tuple[int, int] | None = None,
+        fps: int | None = None,
+        exposure: int | Literal["auto"] | None = None,
+    ):
         """Select the video device index shown by scan_cameras()."""
         self.camera_index = camera_index
         self.cap: Optional[cv2.VideoCapture] = None
         self.backend: Optional[int] = None
+        self.resolution = resolution
+        self.fps = fps
+        self.exposure = exposure
 
     def open(self) -> bool:
         """Open and verify the camera; return False if all backends fail."""
         if self.cap is not None and self.cap.isOpened():
             return True
         self.close()
-        for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY):
+        failures = []
+        backends = (cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY)
+        if isinstance(self.exposure, int):
+            backends = (cv2.CAP_MSMF, cv2.CAP_DSHOW, cv2.CAP_ANY)
+        for backend in backends:
             capture = cv2.VideoCapture(self.camera_index, backend)
             try:
                 if capture.isOpened():
+                    fps_accepted = self._configure(capture)
                     success, frame = capture.read()
                     if success and frame is not None:
+                        self._check_format(capture, frame, fps_accepted)
                         self.cap = capture
                         self.backend = backend
                         return True
+            except (cv2.error, OSError) as error:
+                failures.append(str(error))
             finally:
                 if self.cap is not capture:
                     capture.release()
+        if failures:
+            raise OSError(failures[0])
         return False
+
+    def _configure(self, capture: cv2.VideoCapture) -> bool:
+        if self.resolution is not None:
+            width, height = self.resolution
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        fps_accepted = self.fps is None or capture.set(cv2.CAP_PROP_FPS, self.fps)
+        if self.resolution == (1920, 1080) and self.fps == 30 and capture.getBackendName() == "DSHOW":
+            # Changing FPS can renegotiate the pixel format. Request MJPEG after it for the 1080p30 profile.
+            capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        if self.exposure is not None:
+            backend = capture.getBackendName()
+            if backend not in {"DSHOW", "MSMF"}:
+                raise OSError("Exposure controls require a Windows camera driver.")
+            if self.exposure == "auto":
+                if not capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1):
+                    raise OSError("The camera rejected automatic exposure.")
+            else:
+                if backend == "DSHOW" and not capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0):
+                    raise OSError("The camera rejected manual exposure mode.")
+                if not capture.set(cv2.CAP_PROP_EXPOSURE, self.exposure):
+                    raise OSError(f"The camera rejected {1000 * 2**self.exposure:g} ms exposure.")
+                if backend == "DSHOW" and capture.get(cv2.CAP_PROP_EXPOSURE) != self.exposure:
+                    raise OSError("The camera did not report the requested manual exposure.")
+        return fps_accepted
+
+    def _check_format(self, capture: cv2.VideoCapture, frame: np.ndarray, fps_accepted: bool) -> None:
+        if self.resolution is not None:
+            height, width = frame.shape[:2]
+            if (width, height) != self.resolution:
+                requested_width, requested_height = self.resolution
+                raise OSError(
+                    f"The camera returned {width} x {height} instead of {requested_width} x {requested_height}."
+                )
+        if self.fps is not None:
+            actual = capture.get(cv2.CAP_PROP_FPS)
+            if isfinite(actual) and actual > 0:
+                if not isclose(actual, self.fps, abs_tol=0.1):
+                    raise OSError(f"The camera reported {actual:g} FPS instead of {self.fps} FPS.")
+            elif not fps_accepted:
+                raise OSError(f"The camera rejected {self.fps} FPS.")
 
     def read(self) -> np.ndarray:
         """Read one BGR frame; raise RuntimeError if closed or capture fails."""

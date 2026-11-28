@@ -12,6 +12,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_async_db_session_ctx
+from entities.usb_camera_stream import CameraSettingsError
 from pydantic_models import Sink, Source
 from pydantic_models.base import Pagination
 from pydantic_models.sink import SinkList
@@ -186,6 +187,8 @@ class ConfigurationService:
             video_stream = VideoStreamService.get_video_stream(source)
             if video_stream:
                 video_stream.get_data()
+        except CameraSettingsError:
+            raise
         except Exception as error:
             logger.error(f"Source connectivity validation failed. {error}")
             return False

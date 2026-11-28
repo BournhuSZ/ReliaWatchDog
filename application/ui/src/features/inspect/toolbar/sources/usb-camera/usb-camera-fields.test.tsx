@@ -10,6 +10,7 @@ import { TestProviders } from 'src/providers';
 
 import { UsbCameraSourceConfig } from '../util';
 import { UsbCameraFields } from './usb-camera-fields.component';
+import { usbCameraBodyFormatter } from './utils';
 
 const getMockState = (props: Partial<UsbCameraSourceConfig> = {}): UsbCameraSourceConfig => ({
     id: 'test-id',
@@ -36,10 +37,32 @@ describe('UsbCameraFields', () => {
 
         return render(
             <TestProviders>
-                <UsbCameraFields defaultState={state} />
+                <form aria-label='USB camera configuration'>
+                    <UsbCameraFields defaultState={state} />
+                </form>
             </TestProviders>
         );
     };
+
+    it('submits saved capture settings', () => {
+        const settings = { width: 1920, height: 1080, capture_fps: 30, exposure: -7 };
+        renderComponent(getMockState(settings));
+
+        const form = screen.getByRole<HTMLFormElement>('form', { name: 'USB camera configuration' });
+        expect(usbCameraBodyFormatter(new FormData(form))).toMatchObject(settings);
+    });
+
+    it('submits null for settings left at their driver defaults', () => {
+        renderComponent(getMockState());
+
+        const form = screen.getByRole<HTMLFormElement>('form', { name: 'USB camera configuration' });
+        expect(usbCameraBodyFormatter(new FormData(form))).toMatchObject({
+            width: null,
+            height: null,
+            capture_fps: null,
+            exposure: null,
+        });
+    });
 
     it('displays the default name value', () => {
         const name = 'Test Camera';

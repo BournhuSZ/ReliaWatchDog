@@ -29,25 +29,34 @@ def test_library_groups_revisions_and_reports_invalid_files(tmp_path):
     )
     save_recipe(tmp_path / "one.json", base)
     save_recipe(tmp_path / "two.json", replace(base, profile=replace(base.profile, revision=uuid4().hex)))
+    save_recipe(tmp_path / "three.json", replace(base, specimen=SpecimenDetails("Part B", "", "Family A", "")))
     save_recipe(tmp_path / "legacy.json", replace(base, specimen=SpecimenDetails()))
     (tmp_path / "bad.json").write_text("{bad", encoding="utf-8")
     library = RecipeLibrary()
     library.setDirectory(str(tmp_path))
     assert library.status["families"] == ["Family A", "Unassigned family"]
     assert "1 invalid" in library.status["message"]
-    library.selectFamily("Family A")
-    assert library.status["uuts"] == ["Part A · 001234567890"]
+    assert library.status["family"] == "Family A"
+    assert library.status["uuts"] == ["Part A · 001234567890", "Part B"]
+    assert [row["uut"] for row in library.status["revisions"]] == ["Part A · 001234567890"] * 2
+    path = str((tmp_path / "one.json").resolve())
+    assert library.status["selected"] == path
+    other_path = str((tmp_path / "three.json").resolve())
+    library.selectUut("Part B")
+    assert library.status["selected"] == other_path
+    assert library.status["detail"]["uut"] == "Part B"
     library.selectUut("Part A · 001234567890")
     assert len(library.status["revisions"]) == 2
-    path = library.status["revisions"][0]["path"]
-    library.selectRecipe(path)
+    library.selectRecipe(other_path)
+    assert library.status["selected"] == path
     assert library.status["detail"]["article"] == "001234567890"
     assert library.status["detail"]["modified"] != "Not recorded"
     assert library.status["detail"]["trained"] == "Not recorded"
     library.selectFamily("Unassigned family")
-    assert library.status["selected"] == ""
+    legacy = str((tmp_path / "legacy.json").resolve())
+    assert library.status["selected"] == legacy
     library.selectRecipe(path)
-    assert library.status["selected"] == ""
+    assert library.status["selected"] == legacy
 
 
 def test_training_time_survives_recipe_packaging_and_rejects_changed_weights(tmp_path):

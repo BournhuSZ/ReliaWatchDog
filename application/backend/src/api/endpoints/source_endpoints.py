@@ -13,6 +13,7 @@ from fastapi.openapi.models import Example
 from fastapi.responses import FileResponse, Response
 
 from api.dependencies import PaginationLimit, get_configuration_service, get_project_id, get_source_id
+from entities.usb_camera_stream import CameraSettingsError
 from pydantic_models import Source, SourceType
 from pydantic_models.source import SourceAdapter, SourceCreate, SourceCreateAdapter, SourceList
 from services import ConfigurationService, ResourceAlreadyExistsError, ResourceInUseError, ResourceNotFoundError
@@ -118,7 +119,10 @@ async def create_source(
         )
 
     # Validate source connectivity before creating
-    is_reachable = await configuration_service.validate_source_connectivity(validated_source)
+    try:
+        is_reachable = await configuration_service.validate_source_connectivity(validated_source)
+    except CameraSettingsError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
     if not is_reachable:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
