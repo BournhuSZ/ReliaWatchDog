@@ -18,7 +18,14 @@ from typing import Literal, Protocol
 
 import cv2
 
-from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES, MarkerState, Observation, SyncResult, SyncState
+from rdt_monitor.domain import (
+    DEFAULT_INSPECTION_FRAMES,
+    MarkerState,
+    Observation,
+    PositionInkRejection,
+    SyncResult,
+    SyncState,
+)
 from rdt_monitor.replay import Image, Region, ReplayRecipe
 from rdt_monitor.synchronization import CycleSynchronizer
 
@@ -391,7 +398,7 @@ class MarkerTrial:
         self._result = result
         if result.state == SyncState.LOST:
             raise SynchronizationFault(result.reason)
-        if result.cycle_started and self._photo_capture is not None:
+        if (result.cycle_started or result.position_ink_rejected) and self._photo_capture is not None:
             self._photo_capture(frame.image, result)
         if result.inspection_ready and self._cycle_capture is not None:
             self._cycle_capture(frame.image, result)
@@ -399,18 +406,19 @@ class MarkerTrial:
             self._inspection_capture(tuple(self._inspection_frames), result)
             self._inspection_frames.clear()
 
-    def _position_ink_rejection(self, image: Image, minimum: float) -> str:
-        suffix = " · Cycle not counted; photo not saved"
+    def _position_ink_rejection(self, image: Image, minimum: float) -> PositionInkRejection | None:
+        suffix = " · Cycle not counted"
         reference = self.recipe.position_appearance
         if reference is None:
-            return f"Position mark ink check unavailable: no reference{suffix}"
+            return PositionInkRejection(f"Position mark ink check unavailable: no reference{suffix}", minimum)
         try:
             score, arm = reference.ink_retention(image, self.recipe.position)
         except (ValueError, cv2.error) as error:
-            return f"Position mark ink check unavailable: {error}{suffix}"
+            return PositionInkRejection(f"Position mark ink check unavailable: {error}{suffix}", minimum)
         if score < minimum:
-            return f"Position mark ink check failed: {arm} arm {score:.1%} retained; minimum {minimum:.1%}{suffix}"
-        return ""
+            reason = f"Position mark ink check failed: {arm} arm {score:.1%} retained; minimum {minimum:.1%}{suffix}"
+            return PositionInkRejection(reason, minimum, score, arm)
+        return None
 
 
 class CameraPreview:

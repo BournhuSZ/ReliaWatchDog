@@ -63,7 +63,9 @@ Window {
         )
     }
     function tone(verdict) {
-        return verdict === "Defect detected" ? theme.colors.defect : verdict === "No defect detected" ? theme.colors.normal : verdict === "Needs review" ? theme.colors.review : theme.secondary
+        return verdict === "Defect detected" ? theme.colors.defect
+            : verdict === "No defect detected" ? theme.colors.normal
+            : verdict === "Needs review" || verdict === "Mark ink rejected" ? theme.colors.review : theme.secondary
     }
     title: qsTr("Results timeline")
     color: theme.background
@@ -262,19 +264,22 @@ Window {
                     id: resultRow
                     required property int index
                     required property var modelData
-                    readonly property string resultLabel: modelData.cyclePhoto ? qsTr("Cycle photo") : modelData.verdict
+                    readonly property string resultLabel: modelData.markInkRejection ? qsTr("掉色拦截")
+                        : modelData.cyclePhoto ? qsTr("Cycle photo") : modelData.verdict
                     readonly property string modeLabel: modelData.runMode === "count_and_save"
                         ? qsTr("Counting and saving image")
                         : modelData.inspection_frames === 1 ? qsTr("Single frame")
                         : modelData.inspection_frames === 3 ? qsTr("Three frames · vote")
                         : qsTr("Count and inspect")
-                    readonly property string heading: qsTr("%1 · Cycle %2 · %3")
-                        .arg(modelData.localTime).arg(modelData.cycle).arg(resultLabel)
+                    readonly property string heading: modelData.markInkRejection
+                        ? qsTr("%1 · %2").arg(modelData.localTime).arg(resultLabel)
+                        : qsTr("%1 · Cycle %2 · %3").arg(modelData.localTime).arg(modelData.cycle).arg(resultLabel)
                     readonly property string frameLabel: qsTr("Frame %1")
-                        .arg((modelData.cyclePhoto ? modelData.frame : modelData.representativeFrame) ?? "—")
+                        .arg((modelData.cyclePhoto || modelData.markInkRejection
+                            ? modelData.frame : modelData.representativeFrame) ?? "—")
                     readonly property string details: [
                         frameLabel,
-                        modelData.cyclePhoto ? ""
+                        modelData.cyclePhoto || modelData.markInkRejection ? ""
                             : qsTr("Score %1").arg(modelData.score === "" ? "—" : Number(modelData.score).toFixed(3)),
                         modelData.family,
                         modelData.uut,

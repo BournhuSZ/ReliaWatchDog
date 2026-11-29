@@ -1,10 +1,12 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Save full camera frames for manual review of completed cycles."""
+"""Save exact camera frames for completed cycles and Position mark rejections."""
 
+import json
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -14,6 +16,8 @@ import cv2
 from rdt_monitor.collection import atomic_bytes, local_file
 from rdt_monitor.domain import SyncResult
 from rdt_monitor.replay import Image
+
+MARKER_REJECTION_FOLDER = "marker-rejection-photos"
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,7 @@ class CyclePhotos:
     def __init__(self, run_folder: Path) -> None:
         self.folder = local_file(run_folder, "cycle-photos")
         self.folder.mkdir()
+        self.rejection_folder = local_file(run_folder, MARKER_REJECTION_FOLDER)
         self.finished = Event()
         self._stop = Event()
         self._lock = Lock()
@@ -39,6 +44,8 @@ class CyclePhotos:
         self._recent_paths: deque[Path] = deque(maxlen=128)
         self._saved = self._pending = self._missed = 0
         self._last_error = ""
+        self._committed = 0
+        self._rejection_error = ""
         self._thread = Thread(target=self._write, name="rdt-cycle-photos", daemon=True)
 
     def start(self) -> None:
@@ -46,7 +53,7 @@ class CyclePhotos:
         self._thread.start()
 
     def capture(self, image: Image, result: SyncResult) -> None:
-        """Queue the exact completed-cycle frame without waiting on storage."""
+        """Queue the exact return frame without waiting on storage."""
         with self._lock:
             if self._stop.is_set():
                 self._miss(result, "photo writer stopped")
@@ -57,6 +64,8 @@ class CyclePhotos:
             except Full:
                 self._miss(result, "photo queue full")
             else:
+                if result.position_ink_rejected:
+                    return
                 self._pending += 1
 
     def stop(self) -> None:
@@ -70,16 +79,25 @@ class CyclePhotos:
             return PhotoProgress(self._saved, self._pending, self._missed, self._last_error)
 
     def saved_since(self, seen: int) -> tuple[int, tuple[Path, ...] | None]:
-        """Return newly committed paths, or request a folder scan after a gap."""
+        """Return committed photos or rejection records, or request a scan after a gap."""
         with self._lock:
-            pending = self._saved - seen
+            pending = self._committed - seen
             if pending == 0:
-                return self._saved, ()
+                return self._committed, ()
             if pending < 0 or pending > len(self._recent_paths):
-                return self._saved, None
-            return self._saved, tuple(self._recent_paths)[-pending:]
+                return self._committed, None
+            return self._committed, tuple(self._recent_paths)[-pending:]
+
+    @property
+    def rejection_error(self) -> str:
+        """Return the most recent rejected-frame save error."""
+        with self._lock:
+            return self._rejection_error
 
     def _miss(self, result: SyncResult, reason: str) -> None:
+        if result.position_ink_rejected:
+            self._rejection_error = f"Frame {result.frame_id}: {reason}"
+            return
         self._missed += 1
         self._last_error = f"Cycle {result.observed_cycles}, frame {result.frame_id}: {reason}"
 
@@ -93,20 +111,44 @@ class CyclePhotos:
                         return
                     continue
                 try:
-                    name = f"cycle-{result.observed_cycles:08d}-frame-{result.frame_id:08d}.jpg"
-                    path = local_file(self.folder, name)
                     ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
                     if not ok:
                         raise OSError("JPEG encoding failed")
-                    atomic_bytes(path, encoded.tobytes())
-                except (OSError, ValueError, cv2.error) as error:
+                    if result.position_ink_rejected:
+                        path = self._write_rejection(result, encoded.tobytes())
+                    else:
+                        name = f"cycle-{result.observed_cycles:08d}-frame-{result.frame_id:08d}.jpg"
+                        path = local_file(self.folder, name)
+                        atomic_bytes(path, encoded.tobytes())
+                except (OSError, RuntimeError, ValueError, cv2.error) as error:
                     with self._lock:
-                        self._pending -= 1
+                        if not result.position_ink_rejected:
+                            self._pending -= 1
                         self._miss(result, str(error))
                 else:
                     with self._lock:
-                        self._pending -= 1
+                        if not result.position_ink_rejected:
+                            self._pending -= 1
+                            self._saved += 1
                         self._recent_paths.append(path)
-                        self._saved += 1
+                        self._committed += 1
         finally:
             self.finished.set()
+
+    def _write_rejection(self, result: SyncResult, encoded: bytes) -> Path:
+        rejection = result.ink_rejection
+        if rejection is None:
+            raise ValueError("Missing Position mark rejection details")
+        folder = local_file(self.folder.parent, MARKER_REJECTION_FOLDER)
+        folder.mkdir(exist_ok=True)
+        stem = f"frame-{result.frame_id:08d}"
+        photo = local_file(folder, f"{stem}.jpg")
+        record = local_file(folder, f"{stem}.json")
+        metadata = dict(
+            asdict(rejection),
+            frame_id=result.frame_id,
+            recorded_utc=datetime.now(UTC).isoformat(),
+        )
+        atomic_bytes(photo, encoded)
+        atomic_bytes(record, json.dumps(metadata, allow_nan=False).encode("utf-8"))
+        return record

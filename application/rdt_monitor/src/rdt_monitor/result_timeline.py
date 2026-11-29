@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from heapq import nlargest
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -13,6 +14,7 @@ from uuid import uuid4
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from rdt_monitor.collection import local_file
+from rdt_monitor.cycle_photos import MARKER_REJECTION_FOLDER
 from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES
 
 RUN_FOLDER = re.compile(r"run-([a-f0-9]{12})")
@@ -20,6 +22,8 @@ PHOTO_FOLDER = re.compile(r"run-([a-f0-9]{12})-cycle-photos")
 PHOTO_NAME = re.compile(r"cycle-([0-9]{8,})-frame-([0-9]{8,})\.jpg")
 JOURNAL_NAME = "results-live.csv"
 CYCLE_PHOTO = "Cycle photo"
+MARK_INK_REJECTED = "Mark ink rejected"
+REJECTION_NAME = re.compile(r"frame-([0-9]{8,})\.json")
 
 
 class ResultTimeline(QObject):
@@ -59,8 +63,10 @@ class ResultTimeline(QObject):
         self.error = ""
         self._current = []
         self._current_photos: dict[Path, dict] = {}
+        self._current_rejections: dict[Path, dict] = {}
         self._archive = None
         self._cycle_photos: dict[Path, dict] = {}
+        self._marker_rejections: dict[Path, dict] = {}
         self._history_sequence = 0
         self._history = {"rows": [], "count": 0, "matched": 0, "latestRun": "", "families": [], "uuts": []}
         self._filters = None
@@ -69,7 +75,8 @@ class ResultTimeline(QObject):
     def status(self) -> dict[str, object]:
         """Return recent points, journal path and any recording error."""
         return dict(
-            rows=self.rows.copy(), count=self.count + len(self._current_photos), path=str(self.path), error=self.error,
+            rows=self.rows.copy(), count=self.count + len(self._current_photos) + len(self._current_rejections),
+            path=str(self.path), error=self.error,
             folder=str(self._run_folder) if self._run_folder is not None else "",
         )
 
@@ -100,7 +107,7 @@ class ResultTimeline(QObject):
     @property
     def has_session_results(self) -> bool:
         """Return whether this session has inspection results or committed photos."""
-        return bool(self._current or self._current_photos)
+        return bool(self._current or self._current_photos or self._current_rejections)
 
     def _append_journal(self, path: Path, record: dict[str, object]) -> None:
         self._journal_paths.add(path)
@@ -205,6 +212,9 @@ class ResultTimeline(QObject):
             if not directory.is_symlink()
             for path in directory.glob("cycle-*-frame-*.jpg")
         )
+        self._index_marker_rejections(
+            path for folder in runs for path in (folder / MARKER_REJECTION_FOLDER).glob("frame-*.json")
+        )
         self._update_history()
 
     def add_cycle_photos(self, paths: Iterable[Path]) -> None:
@@ -269,6 +279,74 @@ class ResultTimeline(QObject):
             self._history_sequence -= 1
             self._add_display_fields(record, recorded, self._history_sequence)
             self._cycle_photos[path] = record
+            added = True
+        return added
+
+    def add_marker_rejections(self, paths: Iterable[Path]) -> None:
+        """Add recently committed Position mark evidence to this session's Timeline."""
+        paths = tuple(paths)
+        changed = self._index_marker_rejections(paths)
+        current_count = len(self._current_rejections)
+        for path in paths:
+            photo = path.with_suffix(".jpg").absolute()
+            if photo in self._marker_rejections:
+                self._current_rejections[photo] = self._marker_rejections[photo]
+        if current_count != len(self._current_rejections):
+            self.changed.emit()
+        if changed and self._archive is not None:
+            self._update_history()
+
+    def _index_marker_rejections(self, paths: Iterable[Path]) -> bool:
+        added = False
+        identities = {}
+        for path in paths:
+            directory = path.parent
+            run_dir = directory.parent
+            folder_match = RUN_FOLDER.fullmatch(run_dir.name)
+            match = REJECTION_NAME.fullmatch(path.name)
+            if directory.name != MARKER_REJECTION_FOLDER or folder_match is None or match is None:
+                continue
+            try:
+                if run_dir.resolve().parent != self.root or directory.resolve() != directory.absolute():
+                    continue
+                photo = local_file(directory, path.with_suffix(".jpg").name)
+                if photo in self._marker_rejections:
+                    continue
+                with local_file(directory, path.name).open("rb") as stream:
+                    content = stream.read(8193)
+                if len(content) > 8192:
+                    continue
+                metadata = json.loads(content)
+                frame = int(match[1])
+                if not isinstance(metadata, dict) or metadata.get("frame_id") != frame:
+                    continue
+                recorded = datetime.fromisoformat(metadata["recorded_utc"])
+                score, threshold = metadata["score"], metadata["threshold"]
+                score_valid = score is None or type(score) in (int, float) and isfinite(score) and 0 <= score <= 1
+                if (
+                    recorded.utcoffset() is None
+                    or type(threshold) not in (int, float) or not isfinite(threshold) or not 0 < threshold <= 1
+                    or not score_valid
+                ):
+                    continue
+                reason, arm = metadata["reason"], metadata["arm"]
+                if not isinstance(reason, str) or arm not in ("", "left", "right", "top", "bottom"):
+                    continue
+            except (OSError, RuntimeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            run = folder_match[1]
+            if run not in identities:
+                identities[run] = self._read_run_details(run)
+            specimen, uut, family, _, _ = identities[run]
+            record = dict(
+                run=run, specimen=specimen, uut=uut, family=family, cycle="", frame=frame,
+                verdict=MARK_INK_REJECTED, score=score, threshold=threshold, error=reason, arm=arm,
+                evidence=str(photo) if photo.is_file() else "", markInkRejection=True, runMode="count_and_save",
+            )
+            self._history_sequence -= 1
+            self._add_display_fields(record, recorded, self._history_sequence)
+            record["recorded_utc"] = recorded.isoformat()
+            self._marker_rejections[photo] = record
             added = True
         return added
 
@@ -350,6 +428,7 @@ class ResultTimeline(QObject):
 
     def _update_history(self) -> None:
         records = (self._archive or []) + self._current + list(self._cycle_photos.values())
+        records += list(self._marker_rejections.values())
         latest = max(records, key=lambda row: (row["time"], row["sequence"]), default={})
         families = sorted({row["family"] for row in records if row.get("family")}, key=str.casefold)
         uuts = []
@@ -370,11 +449,11 @@ class ResultTimeline(QObject):
                 and start <= row["time"] * 1000 <= end
                 and (not family or row.get("family") == family)
                 and (not uut or (row.get("uut") or row.get("specimen")) == uut)
-                and (not failures_only or row.get("verdict") == "Defect detected")
+                and (not failures_only or row.get("verdict") in ("Defect detected", MARK_INK_REJECTED))
             ]
         rows = nlargest(self.display_limit, matches, key=lambda row: (row["time"], row["sequence"]))
         for row in rows:
-            if not row.get("cyclePhoto") and "representativeFrame" not in row:
+            if not (row.get("cyclePhoto") or row.get("markInkRejection")) and "representativeFrame" not in row:
                 frame, frames = self._saved_inspection_details(row)
                 row["representativeFrame"] = frame
                 row["inspection_frames"] = row.get("inspection_frames") or frames
@@ -392,9 +471,9 @@ class ResultTimeline(QObject):
         """Check live ROI rows and the displayed history for an evidence path."""
         return bool(path and any(row.get("evidence") == path for row in self.rows + self._history["rows"]))
 
-    def is_cycle_photo(self, path: Path) -> bool:
+    def is_photo_evidence(self, path: Path) -> bool:
         """Recognize an indexed full-frame photo from the results directory."""
-        return path in self._cycle_photos
+        return path in self._cycle_photos or path in self._marker_rejections
 
     def export(self, destination: Path) -> None:
         """Export this app session's results across all of its run journals.
@@ -418,7 +497,7 @@ class ResultTimeline(QObject):
                 temporary = Path(stream.name)
                 writer = csv.DictWriter(stream, fieldnames=self.fields, extrasaction="ignore")
                 writer.writeheader()
-                records = self._current + list(self._current_photos.values())
+                records = self._current + list(self._current_photos.values()) + list(self._current_rejections.values())
                 writer.writerows(sorted(records, key=lambda record: record["time"]))
             temporary.replace(destination)
         finally:

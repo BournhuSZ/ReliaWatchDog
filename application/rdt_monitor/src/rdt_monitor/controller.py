@@ -652,7 +652,8 @@ class MonitorController:
         return tuple(updates)
 
     def _record_position_ink_rejection(self, event: SyncResult) -> None:
-        if self.run_output_folder is None or self.run_record is None:
+        rejection = event.ink_rejection
+        if self.run_output_folder is None or self.run_record is None or rejection is None:
             return
         path = local_file(self.run_output_folder, "marker-rejections.jsonl")
         record = {
@@ -661,7 +662,7 @@ class MonitorController:
             "frame_id": event.frame_id,
             "received_at": event.timestamp,
             "observed_cycles": event.observed_cycles,
-            "reason": event.reason,
+            **asdict(rejection),
         }
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record) + "\n")

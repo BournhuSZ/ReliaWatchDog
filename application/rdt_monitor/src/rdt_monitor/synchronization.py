@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from math import isfinite
 
-from rdt_monitor.domain import MarkerState, Observation, SyncConfig, SyncResult, SyncState
+from rdt_monitor.domain import MarkerState, Observation, PositionInkRejection, SyncConfig, SyncResult, SyncState
 
 
 class CycleSynchronizer:
@@ -42,13 +42,16 @@ class CycleSynchronizer:
         self._recoverable = False
 
     def observe(
-        self, observation: Observation, *, position_ink_rejection: Callable[[], str] | None = None
+        self,
+        observation: Observation,
+        *,
+        position_ink_rejection: Callable[[], PositionInkRejection | None] | None = None,
     ) -> SyncResult:
         """Consume a source observation without permitting silent resynchronization.
 
         Args:
             observation (Observation): Next frame in source order.
-            position_ink_rejection: Optional final return check yielding a rejection reason.
+            position_ink_rejection: Optional final return check yielding rejection details.
 
         Returns:
             SyncResult: Cycle/position events or a latched unknown-coverage fault.
@@ -155,8 +158,9 @@ class CycleSynchronizer:
             self._motion_started_at = None
             self._cycle_reference = observation.timestamp
             self.state = SyncState.TRACKING
-            if position_ink_rejection is not None and (reason := position_ink_rejection()):
-                return self._result(observation, reason=reason, position_ink_rejected=True)
+            rejection = position_ink_rejection() if position_ink_rejection is not None else None
+            if rejection is not None:
+                return self._result(observation, reason=rejection.reason, ink_rejection=rejection)
             self.observed_cycles += 1
             missing = tuple(
                 number
@@ -231,7 +235,7 @@ class CycleSynchronizer:
         reason: str = "",
         *,
         missing_return_marks: tuple[int, ...] = (),
-        position_ink_rejected: bool = False,
+        ink_rejection: PositionInkRejection | None = None,
     ) -> SyncResult:
         return SyncResult(
             observation.frame_id,
@@ -245,5 +249,5 @@ class CycleSynchronizer:
             missing_return_marks=missing_return_marks,
             recoverable=self._recoverable,
             baseline_ready=self._baseline_seen and self.state != SyncState.LOST,
-            position_ink_rejected=position_ink_rejected,
+            ink_rejection=ink_rejection,
         )

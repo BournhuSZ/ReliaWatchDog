@@ -75,6 +75,16 @@ class Observation:
 
 
 @dataclass(frozen=True)
+class PositionInkRejection:
+    """Measured reason for rejecting an otherwise complete return."""
+
+    reason: str
+    threshold: float
+    score: float | None = None
+    arm: str = ""
+
+
+@dataclass(frozen=True)
 class SyncResult:
     """Synchronization result for one source frame, not a defect assessment.
 
@@ -88,7 +98,7 @@ class SyncResult:
         reason (str): Operator-readable explanation, including a fault cause if present.
         fault_detail (str): Captured context for a synchronization fault.
         camera_timing (str): Two-frame camera diagnostic for the event log.
-        position_ink_rejected (bool): An otherwise complete cycle rejected by the Position mark check.
+        ink_rejection (PositionInkRejection | None): Details of a rejected return.
     """
 
     frame_id: int
@@ -103,7 +113,12 @@ class SyncResult:
     missing_return_marks: tuple[int, ...] = ()
     recoverable: bool = False
     baseline_ready: bool = False
-    position_ink_rejected: bool = False
+    ink_rejection: PositionInkRejection | None = None
+
+    @property
+    def position_ink_rejected(self) -> bool:
+        """Return whether the Position mark check rejected this cycle."""
+        return self.ink_rejection is not None
 
 
 @dataclass(frozen=True)

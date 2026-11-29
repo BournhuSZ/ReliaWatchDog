@@ -6,7 +6,8 @@ Panel {
     id: preview
     required property var result
     required property var monitor
-    readonly property bool photoOnly: !!result?.cyclePhoto
+    readonly property bool inkRejection: !!result?.markInkRejection
+    readonly property bool photoOnly: !!result?.cyclePhoto || inkRejection
     readonly property string evidencePath: result?.evidence || ""
     readonly property var images: visible && evidencePath ? monitor.resultEvidenceImages(evidencePath) : ({})
     property string requestedImage: "roi"
@@ -22,11 +23,33 @@ Panel {
         Label {
             Layout.fillWidth: true
             visible: !!preview.result
-            text: preview.result ? qsTr("Cycle %1 · %2").arg(preview.result.cycle)
+            text: preview.inkRejection ? qsTr("掉色拦截")
+                : preview.result ? qsTr("Cycle %1 · %2").arg(preview.result.cycle)
                 .arg(preview.photoOnly ? qsTr("Cycle photo") : preview.result.verdict) : ""
             color: preview.theme.heading
             font.bold: true
             elide: Text.ElideRight
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: preview.inkRejection
+            text: preview.inkRejection
+                ? qsTr("Frame %1 · Retained %2 · Minimum %3")
+                    .arg(preview.result.frame)
+                    .arg(preview.result.score == null ? "—" : qsTr("%1%").arg((preview.result.score * 100).toFixed(1)))
+                    .arg(qsTr("%1%").arg((preview.result.threshold * 100).toFixed(1)))
+                : ""
+            wrapMode: Text.WordWrap
+            color: preview.theme.text
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: preview.inkRejection
+            text: preview.inkRejection ? (preview.result.error || "") : ""
+            wrapMode: Text.WordWrap
+            color: preview.theme.secondary
         }
 
         RowLayout {
@@ -70,7 +93,8 @@ Panel {
                 fillMode: Image.PreserveAspectFit
                 asynchronous: true
                 cache: false
-                Accessible.name: preview.photoOnly ? qsTr("Camera photo of the selected cycle")
+                Accessible.name: preview.inkRejection ? qsTr("Camera photo of the rejected Position mark")
+                    : preview.photoOnly ? qsTr("Camera photo of the selected cycle")
                     : qsTr("Evidence from the selected inspection")
             }
             Label {

@@ -232,6 +232,7 @@ class MonitorViewModel(QObject):
         self.timeline = ResultTimeline(self._output_root, self)
         self._timeline_photo_writer: CyclePhotos | None = None
         self._timeline_photos_seen = 0
+        self._timeline_rejection_error = ""
         self._worker_factory = worker_factory
         self._setup_open = False
         self._replay_path = ""
@@ -415,7 +416,7 @@ class MonitorViewModel(QObject):
         images = {}
         if folder is not None:
             photo = Path(path)
-            if self.timeline.is_cycle_photo(photo):
+            if self.timeline.is_photo_evidence(photo):
                 try:
                     photo = local_file(folder, photo.name)
                     if photo.is_file():
@@ -532,6 +533,7 @@ class MonitorViewModel(QObject):
                 self._index_photo_commits(previous, self._timeline_photos_seen)
             self._timeline_photo_writer = writer
             self._timeline_photos_seen = 0
+            self._timeline_rejection_error = ""
         if writer is not None:
             self._timeline_photos_seen = self._index_photo_commits(writer, self._timeline_photos_seen)
 
@@ -539,8 +541,19 @@ class MonitorViewModel(QObject):
         saved, paths = writer.saved_since(seen)
         if paths is None:
             self.timeline.add_cycle_photos(writer.folder.glob("cycle-*-frame-*.jpg"))
+            self.timeline.add_marker_rejections(writer.rejection_folder.glob("frame-*.json"))
         elif paths:
-            self.timeline.add_cycle_photos(paths)
+            self.timeline.add_cycle_photos(path for path in paths if path.suffix == ".jpg")
+            self.timeline.add_marker_rejections(path for path in paths if path.suffix == ".json")
+        error = writer.rejection_error
+        if error and error != self._timeline_rejection_error:
+            self._timeline_rejection_error = error
+            self.events.append(
+                "Position mark rejection photo unavailable",
+                error,
+                writer.folder.parent.name.removeprefix("run-"),
+                severity="warning",
+            )
         return saved
 
     def _refresh(self) -> None:
