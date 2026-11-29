@@ -23,7 +23,7 @@ Panel {
         Label {
             Layout.fillWidth: true
             visible: !!preview.result
-            text: preview.inkRejection ? qsTr("掉色拦截")
+            text: preview.inkRejection ? qsTr("Mark ink rejected")
                 : preview.result ? qsTr("Cycle %1 · %2").arg(preview.result.cycle)
                 .arg(preview.photoOnly ? qsTr("Cycle photo") : preview.result.verdict) : ""
             color: preview.theme.heading

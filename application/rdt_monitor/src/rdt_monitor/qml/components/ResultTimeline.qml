@@ -264,7 +264,7 @@ Window {
                     id: resultRow
                     required property int index
                     required property var modelData
-                    readonly property string resultLabel: modelData.markInkRejection ? qsTr("掉色拦截")
+                    readonly property string resultLabel: modelData.markInkRejection ? qsTr("Mark ink rejected")
                         : modelData.cyclePhoto ? qsTr("Cycle photo") : modelData.verdict
                     readonly property string modeLabel: modelData.runMode === "count_and_save"
                         ? qsTr("Counting and saving image")
