@@ -25,80 +25,143 @@ Popup {
             ActionButton { objectName: "cancelCameraSetup"; theme: popup.theme; text: "Cancel"; onClicked: setup.cancel() }
         }
         RowLayout {
+            id: runModeBar
+            objectName: "setupRunModeBar"
             visible: popup.setup.status.values.specimenId !== "TRAINING-COLLECTION"
             enabled: !popup.setup.status.calibrating
             Layout.fillWidth: true
+            Layout.preferredHeight: 2 * popup.theme.controlHeight + 4
+            Layout.minimumHeight: Layout.preferredHeight
+            Layout.maximumHeight: Layout.preferredHeight
+            spacing: 12
 
-            Label { text: qsTr("Run mode"); color: popup.theme.heading }
-            RadioButton {
-                objectName: "setupCountingOnly"
-                text: qsTr("Counting only")
-                checked: popup.setup.status.runMode === "count_only"
-                onClicked: popup.setup.setRunMode("count_only")
-            }
-            RadioButton {
-                objectName: "setupCountAndInspect"
-                visible: popup.setup.status.bound
-                text: qsTr("Count and inspect")
-                checked: popup.setup.status.runMode === "count_and_inspect"
-                onClicked: popup.setup.setRunMode("count_and_inspect")
-            }
-            RadioButton {
-                objectName: "setupCountAndSave"
-                text: qsTr("Counting and saving image")
-                checked: popup.setup.status.runMode === "count_and_save"
-                onClicked: popup.setup.setRunMode("count_and_save")
-            }
-        }
-        RowLayout {
-            Layout.fillWidth: true
-            visible: popup.setup.status.inspect && popup.setup.status.values.specimenId !== "TRAINING-COLLECTION"
-            enabled: !popup.setup.status.calibrating
+            ColumnLayout {
+                Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: 450
+                Layout.minimumWidth: 360
+                Layout.maximumWidth: 450
+                spacing: 4
 
-            Label { text: qsTr("Inspection mode"); color: popup.theme.heading }
-            ComboBox {
-                objectName: "setupInspectionMode"
-                Accessible.name: qsTr("Inspection mode")
-                model: [qsTr("Single frame · trigger frame"), qsTr("Three frames · vote")]
-                currentIndex: popup.setup.status.inspectionFrames === 1 ? 0 : 1
-                onActivated: (index) => popup.setup.setInspectionFrames(index === 0 ? 1 : 3)
+                Label { text: qsTr("Run mode"); color: popup.theme.heading }
+                RowLayout {
+                    Layout.fillWidth: true
+                    uniformCellSizes: true
+                    spacing: 6
+
+                    RadioButton {
+                        objectName: "setupCountingOnly"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: popup.theme.controlHeight
+                        text: qsTr("Counting only")
+                        checked: popup.setup.status.runMode === "count_only"
+                        onClicked: popup.setup.setRunMode("count_only")
+                    }
+                    RadioButton {
+                        objectName: "setupCountAndInspect"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: popup.theme.controlHeight
+                        enabled: popup.setup.status.bound
+                        text: qsTr("Count and inspect")
+                        checked: popup.setup.status.runMode === "count_and_inspect"
+                        onClicked: popup.setup.setRunMode("count_and_inspect")
+                        ToolTip.visible: hovered && !enabled
+                        ToolTip.text: qsTr("Load a recipe with a detector to inspect.")
+                    }
+                    RadioButton {
+                        objectName: "setupCountAndSave"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: popup.theme.controlHeight
+                        text: qsTr("Count + photo")
+                        checked: popup.setup.status.runMode === "count_and_save"
+                        onClicked: popup.setup.setRunMode("count_and_save")
+                    }
+                }
             }
-        }
-        RowLayout {
-            Layout.fillWidth: true
-            visible: popup.setup.status.runMode === "count_and_save"
-            enabled: !popup.setup.status.calibrating
-            CheckBox {
-                id: checkPositionInk
-                objectName: "setupCheckPositionInk"
-                text: qsTr("Check Position mark ink")
-                checked: popup.setup.status.values.checkPositionInk === true
-                enabled: checked || popup.setup.status.values.recognition === "appearance"
-                onClicked: popup.setup.editField("checkPositionInk", checked)
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Capture the intact dark cross as the Position reference. Save the minimum retained ink for the weakest arm in the recipe. Count + photo skips a cycle if an arm falls below this minimum.")
-            }
-            Label {
-                visible: checkPositionInk.checked
-                text: qsTr("Minimum retained (%)")
-                color: popup.theme.secondary
-            }
-            EntryField {
-                objectName: "setupPositionInkMinimum"
-                visible: checkPositionInk.checked
-                theme: popup.theme
-                Layout.preferredWidth: 64
-                text: String(popup.setup.status.values.positionInkMinimum ?? "")
-                inputMethodHints: Qt.ImhFormattedNumbersOnly
-                Accessible.name: qsTr("Minimum Position mark ink retained, percent")
-                onTextEdited: popup.setup.editField("positionInkMinimum", text)
-            }
-            Label {
+
+            Item { Layout.fillWidth: true }
+
+            Item {
+                objectName: "setupRunModeOptions"
                 Layout.fillWidth: true
-                visible: checkPositionInk.checked && !!popup.setup.status.positionInkPreview
-                text: qsTr("Frozen frame: %1").arg(popup.setup.status.positionInkPreview)
-                wrapMode: Text.WordWrap
-                color: popup.theme.secondary
+                Layout.preferredWidth: 390
+                Layout.minimumWidth: 310
+                Layout.maximumWidth: 390
+                Layout.fillHeight: true
+
+                RowLayout {
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    visible: popup.setup.status.inspect
+                    spacing: 8
+
+                    Item { Layout.fillWidth: true }
+                    Label { text: qsTr("Inspection mode"); color: popup.theme.heading }
+                    ComboBox {
+                        objectName: "setupInspectionMode"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 200
+                        Layout.maximumWidth: 200
+                        Layout.preferredHeight: popup.theme.controlHeight
+                        Accessible.name: qsTr("Inspection mode")
+                        model: [qsTr("Single frame · trigger frame"), qsTr("Three frames · vote")]
+                        currentIndex: popup.setup.status.inspectionFrames === 1 ? 0 : 1
+                        onActivated: (index) => popup.setup.setInspectionFrames(index === 0 ? 1 : 3)
+                    }
+                }
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    visible: popup.setup.status.runMode === "count_and_save"
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: popup.theme.controlHeight
+                        spacing: 8
+
+                        CheckBox {
+                            id: checkPositionInk
+                            objectName: "setupCheckPositionInk"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredHeight: popup.theme.controlHeight
+                            text: qsTr("Check Position mark ink")
+                            checked: popup.setup.status.values.checkPositionInk === true
+                            enabled: checked || popup.setup.status.values.recognition === "appearance"
+                            onClicked: popup.setup.editField("checkPositionInk", checked)
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Use an intact dark cross as the Position reference. A cycle is skipped if an arm falls below the saved minimum.")
+                        }
+                        Label {
+                            visible: checkPositionInk.checked
+                            text: qsTr("Minimum (%)")
+                            color: popup.theme.secondary
+                        }
+                        EntryField {
+                            objectName: "setupPositionInkMinimum"
+                            visible: checkPositionInk.checked
+                            theme: popup.theme
+                            Layout.minimumWidth: 64
+                            Layout.preferredWidth: 64
+                            Layout.maximumWidth: 64
+                            text: String(popup.setup.status.values.positionInkMinimum ?? "")
+                            inputMethodHints: Qt.ImhFormattedNumbersOnly
+                            Accessible.name: qsTr("Minimum Position mark ink retained, percent")
+                            onTextEdited: popup.setup.editField("positionInkMinimum", text)
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignRight
+                        text: checkPositionInk.checked && popup.setup.status.positionInkPreview
+                            ? qsTr("Frozen frame: %1").arg(popup.setup.status.positionInkPreview) : ""
+                        elide: Text.ElideRight
+                        color: popup.theme.secondary
+                    }
+                    Item { Layout.fillHeight: true }
+                }
             }
         }
         RowLayout {
