@@ -13,6 +13,7 @@ from uuid import uuid4
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from rdt_monitor.collection import local_file
+from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES
 
 RUN_FOLDER = re.compile(r"run-([a-f0-9]{12})")
 PHOTO_FOLDER = re.compile(r"run-([a-f0-9]{12})-cycle-photos")
@@ -44,6 +45,7 @@ class ResultTimeline(QObject):
         "error",
         "uut",
         "family",
+        "inspection_frames",
     )
 
     def __init__(self, root: Path, parent: QObject | None = None) -> None:
@@ -170,6 +172,10 @@ class ResultTimeline(QObject):
                         except (KeyError, TypeError, ValueError):
                             continue
                         run = record.get("run", "")
+                        frame_count = record.get("inspection_frames")
+                        record["inspection_frames"] = (
+                            int(frame_count) if frame_count in ("1", str(DEFAULT_INSPECTION_FRAMES)) else None
+                        )
                         if path.name == JOURNAL_NAME and RUN_FOLDER.fullmatch(path.parent.name) and record.get("evidence"):
                             evidence = Path(record["evidence"])
                             if not evidence.is_absolute():
@@ -178,12 +184,13 @@ class ResultTimeline(QObject):
                                     record["evidence"] = str(candidate) if candidate.is_relative_to(path.parent) else ""
                                 except (OSError, RuntimeError, ValueError):
                                     record["evidence"] = ""
-                        if not record.get("uut") or not record.get("family"):
+                        if not record.get("uut") or not record.get("family") or record["inspection_frames"] is None:
                             if run not in run_details:
                                 run_details[run] = self._read_run_details(run)
-                            _, uut, family, _ = run_details[run]
+                            _, uut, family, _, inspection_frames = run_details[run]
                             record["uut"] = record.get("uut") or uut
                             record["family"] = record.get("family") or family
+                            record["inspection_frames"] = record["inspection_frames"] or inspection_frames
                         self._history_sequence -= 1
                         self._add_display_fields(record, recorded, self._history_sequence)
                         self._archive.append(record)
@@ -250,13 +257,14 @@ class ResultTimeline(QObject):
             run = folder_match[1]
             if run not in identities:
                 identities[run] = self._read_run_details(run)
-            specimen, uut, family, inspection_enabled = identities[run]
+            specimen, uut, family, inspection_enabled, inspection_frames = identities[run]
             record = dict(
                 recorded_utc=recorded.isoformat(),
                 run=run, specimen=specimen, uut=uut, family=family,
                 cycle=cycle, frame=frame,
                 verdict=CYCLE_PHOTO, score="", evidence=str(path), cyclePhoto=True,
                 runMode="count_and_inspect" if inspection_enabled else "count_and_save",
+                inspection_frames=inspection_frames,
             )
             self._history_sequence -= 1
             self._add_display_fields(record, recorded, self._history_sequence)
@@ -264,9 +272,9 @@ class ResultTimeline(QObject):
             added = True
         return added
 
-    def _read_run_details(self, run: str) -> tuple[str, str, str, bool]:
+    def _read_run_details(self, run: str) -> tuple[str, str, str, bool, int | None]:
         if not isinstance(run, str) or not re.fullmatch(r"[a-f0-9]{12}", run):
-            return "", "", "", False
+            return "", "", "", False, None
         name = f"run-{run}-setup.json"
         for folder in (self.root / f"run-{run}", self.root):
             path = folder / name
@@ -278,16 +286,18 @@ class ResultTimeline(QObject):
                 if setup["run_id"] == run:
                     configuration = setup["setup"]
                     specimen = configuration["specimen"]
+                    frames = setup.get("inspection_frames")
                     return (
                         str(configuration.get("specimen_id") or ""),
                         str(specimen.get("name") or ""),
                         str(specimen.get("family") or ""),
                         setup.get("run_mode") == "count_and_inspect"
                         or ("run_mode" not in setup and configuration.get("detector") is not None),
+                        frames if type(frames) is int and frames in (1, DEFAULT_INSPECTION_FRAMES) else None,
                     )
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 continue
-        return "", "", "", False
+        return "", "", "", False, None
 
     @Slot(bool, str, float, float, str, str, bool)
     def filterHistory(
@@ -305,19 +315,19 @@ class ResultTimeline(QObject):
         """Stop updating the history view while the window is closed."""
         self._filters = None
 
-    def _saved_representative_frame(self, row: dict) -> int | None:
-        """Read the image frame from a historical result within this results directory."""
+    def _saved_inspection_details(self, row: dict) -> tuple[int | None, int | None]:
+        """Read a historical representative frame and its original sampling mode."""
         evidence = row.get("evidence")
         if not evidence or row.get("score") in ("", None):
-            return None
+            return None, None
         path = Path(evidence)
         try:
             if path.name != "result.json" or not path.resolve(strict=True).is_relative_to(self.root):
-                return None
+                return None, None
             with local_file(path.parent, path.name).open("rb") as stream:
                 content = stream.read(65537)
             if len(content) > 65536:
-                return None
+                return None, None
             metadata = json.loads(content)
             if (
                 not isinstance(metadata, dict)
@@ -325,11 +335,18 @@ class ResultTimeline(QObject):
                 or metadata.get("cycle") != row.get("cycle")
                 or metadata.get("frame_id") != row.get("frame")
             ):
-                return None
+                return None, None
             frame = metadata.get("representative_frame_id", metadata.get("frame_id"))
-            return frame if type(frame) is int and frame >= 0 else None
+            votes = metadata.get("frame_votes")
+            legacy_count = None
+            if not metadata.get("error"):
+                if isinstance(votes, list) and len(votes) in (1, DEFAULT_INSPECTION_FRAMES):
+                    legacy_count = len(votes)
+                elif "frame_votes" not in metadata:
+                    legacy_count = 1
+            return (frame if type(frame) is int and frame >= 0 else None), legacy_count
         except (OSError, RuntimeError, ValueError):
-            return None
+            return None, None
 
     def _update_history(self) -> None:
         records = (self._archive or []) + self._current + list(self._cycle_photos.values())
@@ -358,7 +375,9 @@ class ResultTimeline(QObject):
         rows = nlargest(self.display_limit, matches, key=lambda row: (row["time"], row["sequence"]))
         for row in rows:
             if not row.get("cyclePhoto") and "representativeFrame" not in row:
-                row["representativeFrame"] = self._saved_representative_frame(row)
+                frame, frames = self._saved_inspection_details(row)
+                row["representativeFrame"] = frame
+                row["inspection_frames"] = row.get("inspection_frames") or frames
         self._history = dict(
             rows=rows,
             count=len(records),

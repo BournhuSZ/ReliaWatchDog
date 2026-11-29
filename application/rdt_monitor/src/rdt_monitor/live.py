@@ -14,10 +14,10 @@ from threading import Event, Thread
 import cv2
 import numpy as np
 
-from rdt_monitor.camera import INSPECTION_FRAME_COUNT, CameraFrame
+from rdt_monitor.camera import CameraFrame
 from rdt_monitor.collection import atomic_bytes, local_file
 from rdt_monitor.detection import DetectionResult, DetectionSettings, Predictor, inspect_image, load_exported_model
-from rdt_monitor.domain import SyncResult
+from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES, SyncResult
 from rdt_monitor.lifecycle import InspectionOutcome
 from rdt_monitor.recipes import RecipeDetector, file_digest
 from rdt_monitor.replay import Image
@@ -124,7 +124,7 @@ class LiveInspection:
     def capture_frames(self, frames: tuple[CameraFrame, ...], event: SyncResult) -> None:
         """Queue stable frames ending at the original inspection trigger."""
         if (
-            not 1 <= len(frames) <= INSPECTION_FRAME_COUNT
+            not 1 <= len(frames) <= DEFAULT_INSPECTION_FRAMES
             or (frames[-1].frame_id, frames[-1].received_at) != (event.frame_id, event.timestamp)
             or any(
                 before.frame_id >= after.frame_id or before.received_at >= after.received_at
@@ -133,7 +133,7 @@ class LiveInspection:
         ):
             self._reject(event, "Inspection frames did not match the cycle trigger")
             return
-        self._enqueue(frames, event, INSPECTION_FRAME_COUNT)
+        self._enqueue(frames, event, DEFAULT_INSPECTION_FRAMES)
 
     def _enqueue(self, frames: tuple[CameraFrame, ...], event: SyncResult, expected_frames: int) -> None:
         if self._stop.is_set() or self.failure:

@@ -5,6 +5,8 @@ from datetime import datetime
 from enum import StrEnum
 from math import isfinite
 
+DEFAULT_INSPECTION_FRAMES = 3
+
 
 class MarkerState(StrEnum):
     """Visual marker classification, including explicitly uncertain observations."""
@@ -112,6 +114,7 @@ class RunRecord:
         recipe_version (str): Frozen unqualified settings revision.
         source (str): Recording path, synthetic fixture label, or generic camera index label.
         started_at (datetime): UTC wall-clock start time.
+        inspection_frames (int | None): Frozen sample count for model-based inspection.
     """
 
     run_id: str
@@ -119,6 +122,7 @@ class RunRecord:
     recipe_version: str
     source: str
     started_at: datetime
+    inspection_frames: int | None = None
 
 
 @dataclass(frozen=True)

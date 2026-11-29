@@ -17,11 +17,9 @@ from typing import Literal, Protocol
 
 import cv2
 
-from rdt_monitor.domain import MarkerState, Observation, SyncResult, SyncState
+from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES, MarkerState, Observation, SyncResult, SyncState
 from rdt_monitor.replay import Image, Region, ReplayRecipe
 from rdt_monitor.synchronization import CycleSynchronizer
-
-INSPECTION_FRAME_COUNT = 3
 
 logger = logging.getLogger(__name__)
 
@@ -208,7 +206,7 @@ class MarkerTrial:
         self._cycle_capture: Callable[[Image, SyncResult], None] | None = None
         self._photo_capture = photo_capture
         self._inspection_capture = inspection_capture
-        self._inspection_frames: deque[CameraFrame] = deque(maxlen=INSPECTION_FRAME_COUNT)
+        self._inspection_frames: deque[CameraFrame] = deque(maxlen=DEFAULT_INSPECTION_FRAMES)
         self._stop_requested = Event()
         self._stopped = Event()
         self._paused = False

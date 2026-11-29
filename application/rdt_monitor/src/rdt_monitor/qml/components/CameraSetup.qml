@@ -52,6 +52,20 @@ Popup {
         }
         RowLayout {
             Layout.fillWidth: true
+            visible: popup.setup.status.inspect && popup.setup.status.values.specimenId !== "TRAINING-COLLECTION"
+            enabled: !popup.setup.status.calibrating
+
+            Label { text: qsTr("Inspection mode"); color: popup.theme.heading }
+            ComboBox {
+                objectName: "setupInspectionMode"
+                Accessible.name: qsTr("Inspection mode")
+                model: [qsTr("Single frame · trigger frame"), qsTr("Three frames · vote")]
+                currentIndex: popup.setup.status.inspectionFrames === 1 ? 0 : 1
+                onActivated: (index) => popup.setup.setInspectionFrames(index === 0 ? 1 : 3)
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 12
             ColumnLayout {

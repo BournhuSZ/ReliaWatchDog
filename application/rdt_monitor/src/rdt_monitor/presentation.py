@@ -1099,6 +1099,7 @@ class MonitorViewModel(QObject):
             self._output_root,
             failure_policy=self._failure_policy,
             save_cycle_photos=choice.save_cycle_photos and not training_only,
+            inspection_frames=choice.inspection_frames,
             **worker_options,
         )
         if self.controller.run_output_folder is not None:
@@ -1118,7 +1119,8 @@ class MonitorViewModel(QObject):
         recipe_name = choice.selection[1].name if choice.selection is not None else "Unsaved marker setup"
         photos = self.controller.cycle_photos
         if worker is not None:
-            run_mode = "Count and inspect · Unqualified inspection"
+            inspection_mode = "Single frame · trigger frame" if record.inspection_frames == 1 else "Three frames · vote"
+            run_mode = f"Count and inspect · {inspection_mode} · Unqualified inspection"
         else:
             run_mode = "Counting and saving image" if photos is not None else "Counting only"
         photo_detail = f" · Cycle photos: {photos.folder.name}" if photos is not None else ""
@@ -1361,6 +1363,7 @@ class MonitorViewModel(QObject):
                     cycle=update.ticket.cycle,
                     frame=update.ticket.frame_id,
                     representativeFrame=result_frame if result is not None else None,
+                    inspection_frames=run.inspection_frames if run is not None else None,
                     verdict=update.verdict.value,
                     score=result.score if result is not None else "",
                     pre_clamp_score=result.pre_clamp_score if result is not None else "",
@@ -1444,6 +1447,7 @@ class MonitorViewModel(QObject):
                     cycle=ticket.cycle,
                     frame=ticket.frame_id,
                     verdict="Uninspected",
+                    inspection_frames=run.inspection_frames if run is not None else None,
                     score="",
                     evidence="",
                     error="Inspection unavailable or incomplete",

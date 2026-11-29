@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import Property, QEventLoop, QObject, Signal, Slot
 
+from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES
 from rdt_monitor.lifecycle import RunState
 from rdt_monitor.recipe_organization import create_named_recipe
 from rdt_monitor.recipes import (
@@ -58,6 +59,7 @@ class SetupModel(QObject):
         self._selection: tuple[StoredRecipe, Path] | None = None
         self._counting_only = False
         self._save_cycle_photos = False
+        self._inspection_frames = DEFAULT_INSPECTION_FRAMES
         self._recipe: ReplayRecipe | None = None
         self._values: dict[str, object] = {}
         self._regions: list[Region | None] = [None, None]
@@ -140,6 +142,7 @@ class SetupModel(QObject):
             recipeFile=self._selection[1].name if self._selection else "Unsaved counting-only setup",
             bound=detector is not None,
             inspect=inspect,
+            inspectionFrames=self._inspection_frames,
             runMode="count_and_inspect" if inspect else "count_and_save" if self._save_cycle_photos else "count_only",
             detector=f"Model SHA-256: {detector.model_sha256}\nTraining ROI and model are fixed by the family recipe."
             if detector
@@ -164,6 +167,7 @@ class SetupModel(QObject):
         self._recipe, self._selection = recipe, None
         self._counting_only = False
         self._save_cycle_photos = False
+        self._inspection_frames = DEFAULT_INSPECTION_FRAMES
         self._values = dict(
             settings_values(recipe),
             specimenId=specimen,
@@ -345,6 +349,7 @@ class SetupModel(QObject):
             candidate.image_height,
             counting_only=self._counting_only,
             save_cycle_photos=self._save_cycle_photos,
+            inspection_frames=self._inspection_frames,
         )
 
     def _update(self) -> None:
@@ -377,6 +382,24 @@ class SetupModel(QObject):
             return
         self._counting_only = counting_only
         self._save_cycle_photos = save_cycle_photos
+        self._confirmed = False
+        self._error = ""
+        self._update()
+
+    @Slot(int)
+    def setInspectionFrames(self, frames: int) -> None:
+        """Change the frame count for the draft and require fresh confirmation."""
+        if (
+            not self._open
+            or self._calibration is not None
+            or self._counting_only
+            or self._selection is None
+            or self._selection[0].detector is None
+            or frames not in (1, DEFAULT_INSPECTION_FRAMES)
+            or frames == self._inspection_frames
+        ):
+            return
+        self._inspection_frames = frames
         self._confirmed = False
         self._error = ""
         self._update()

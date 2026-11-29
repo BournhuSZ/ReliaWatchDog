@@ -264,7 +264,10 @@ Window {
                     required property var modelData
                     readonly property string resultLabel: modelData.cyclePhoto ? qsTr("Cycle photo") : modelData.verdict
                     readonly property string modeLabel: modelData.runMode === "count_and_save"
-                        ? qsTr("Counting and saving image") : qsTr("Count and inspect")
+                        ? qsTr("Counting and saving image")
+                        : modelData.inspection_frames === 1 ? qsTr("Single frame")
+                        : modelData.inspection_frames === 3 ? qsTr("Three frames · vote")
+                        : qsTr("Count and inspect")
                     readonly property string heading: qsTr("%1 · Cycle %2 · %3")
                         .arg(modelData.localTime).arg(modelData.cycle).arg(resultLabel)
                     readonly property string frameLabel: qsTr("Frame %1")

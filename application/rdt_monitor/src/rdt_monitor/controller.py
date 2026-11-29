@@ -15,7 +15,7 @@ from uuid import uuid4
 from rdt_monitor.camera import CameraFrame, CameraPreview, CameraStatus, InspectionStability, MarkerTrial
 from rdt_monitor.collection import atomic_bytes, local_file
 from rdt_monitor.cycle_photos import CyclePhotos
-from rdt_monitor.domain import InspectionRecord, RunRecord, SyncResult, SyncState
+from rdt_monitor.domain import DEFAULT_INSPECTION_FRAMES, InspectionRecord, RunRecord, SyncResult, SyncState
 from rdt_monitor.failure_policy import FailureCounter, FailurePolicy
 from rdt_monitor.lifecycle import (
     CycleTicket,
@@ -318,6 +318,7 @@ class MonitorController:
         worker_factory: Callable[..., LiveInspection] = LiveInspection,
         failure_policy: FailurePolicy | None = None,
         save_cycle_photos: bool = False,
+        inspection_frames: int = DEFAULT_INSPECTION_FRAMES,
     ) -> RunRecord:
         """Commit the frozen setup before attaching exact-cycle capture to the camera.
 
@@ -328,6 +329,7 @@ class MonitorController:
             worker_factory (Callable[..., LiveInspection]): Injectable live-worker constructor.
             failure_policy (FailurePolicy | None): Frozen failure response for the new run.
             save_cycle_photos (bool): Save the full camera frame that completes each counted cycle.
+            inspection_frames (int): Use a single trigger frame or three frames with voting.
 
         Returns:
             RunRecord: New immutable run identity after successful source attachment.
@@ -341,6 +343,9 @@ class MonitorController:
             raise RuntimeError("Camera is not ready or the previous run is still stopping")
         if selection is not None and load_recipe(selection[1]) != selection[0]:
             raise ValueError("Reusable recipe changed during setup; load it again")
+        if type(inspection_frames) is not int or inspection_frames not in (1, DEFAULT_INSPECTION_FRAMES):
+            raise ValueError("Inspection mode requires one or three frames")
+        inspect = selection is not None and setup.detector is not None
         run_id = uuid4().hex[:12]
         if output_root.is_symlink() or output_root.resolve() != output_root.absolute():
             raise ValueError("Results directory escapes the selected output root")
@@ -355,6 +360,7 @@ class MonitorController:
             selection[1] if selection is not None else None,
             failure_policy=failure_policy,
             save_cycle_photos=save_cycle_photos,
+            inspection_frames=inspection_frames if inspect else None,
             capture_stability={
                 "seconds": InspectionStability.seconds,
                 "max_mean_change": InspectionStability.max_mean_change,
@@ -364,7 +370,7 @@ class MonitorController:
         )
         photos = CyclePhotos(run_folder) if save_cycle_photos else None
         worker = None
-        if selection is not None and setup.detector is not None:
+        if inspect:
             worker = worker_factory(
                 setup.detector,
                 selection[1],
@@ -383,10 +389,14 @@ class MonitorController:
             if worker is None:
                 self.camera.start_trial(setup.recipe, **photo_options)
             else:
+                capture_options = (
+                    {"capture": worker.capture} if inspection_frames == 1
+                    else {"inspection_capture": worker.capture_frames}
+                )
                 self.camera.start_trial(
                     setup.recipe,
-                    inspection_capture=worker.capture_frames,
                     settling_region=setup.detector.region,
+                    **capture_options,
                     **photo_options,
                 )
         except RuntimeError:
@@ -403,6 +413,7 @@ class MonitorController:
             f"{setup.profile.revision if setup.profile is not None else 'legacy'} / {setup_path.stem}",
             f"Generic camera index {self.camera.status.index}",
             datetime.now(UTC),
+            inspection_frames=inspection_frames if inspect else None,
         )
         self.start(
             record,

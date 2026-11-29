@@ -582,6 +582,7 @@ def save_run_setup(
     failure_policy: FailurePolicy | None = None,
     capture_stability: dict[str, float] | None = None,
     save_cycle_photos: bool = False,
+    inspection_frames: int | None = None,
 ) -> Path:
     """Persist a run's complete setup before accepting camera cycles.
 
@@ -593,6 +594,7 @@ def save_run_setup(
         failure_policy (FailurePolicy | None): Frozen station failure response.
         capture_stability (dict[str, float] | None): Inspection ROI settling limits, if enabled.
         save_cycle_photos (bool): Whether this run requests a full frame for each counted cycle.
+        inspection_frames (int | None): Frozen single-frame or three-frame inspection mode.
 
     Returns:
         Path: Run setup snapshot, separate from reusable recipe files.
@@ -630,6 +632,8 @@ def save_run_setup(
         document["failure_policy"] = asdict(failure_policy)
     if capture_stability is not None:
         document["capture_stability"] = capture_stability
+    if inspection_frames is not None:
+        document["inspection_frames"] = inspection_frames
     atomic_bytes(destination, json.dumps(document, indent=2, allow_nan=False).encode("utf-8"))
     return destination
 
