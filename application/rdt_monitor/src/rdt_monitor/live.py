@@ -5,7 +5,7 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -14,8 +14,9 @@ from threading import Event, Thread
 import cv2
 import numpy as np
 
+from rdt_monitor.camera import INSPECTION_FRAME_COUNT, CameraFrame
 from rdt_monitor.collection import atomic_bytes, local_file
-from rdt_monitor.detection import DetectionResult, Predictor, inspect_image, load_exported_model
+from rdt_monitor.detection import DetectionResult, DetectionSettings, Predictor, inspect_image, load_exported_model
 from rdt_monitor.domain import SyncResult
 from rdt_monitor.lifecycle import InspectionOutcome
 from rdt_monitor.recipes import RecipeDetector, file_digest
@@ -31,12 +32,36 @@ class CycleDetection:
         result (DetectionResult | None): Valid output, if inference succeeded.
         evidence (Path | None): Committed result or grey failure record, if storage permits.
         reason (str): Failure reason, or empty on success.
+        verdict (InspectionOutcome | None): Explicit cycle verdict when aggregating frames.
+        representative_frame_id (int | None): Source frame displayed for the verdict.
     """
 
     event: SyncResult
     result: DetectionResult | None
     evidence: Path | None
     reason: str = ""
+    verdict: InspectionOutcome | None = None
+    representative_frame_id: int | None = None
+
+
+@dataclass(frozen=True)
+class FrameVote:
+    """One camera frame's contribution to the cycle verdict."""
+
+    frame_id: int
+    received_at: float
+    score: float | None
+    verdict: InspectionOutcome
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class InspectionJob:
+    """Source frames and the synchronization event that identifies their cycle."""
+
+    frames: tuple[CameraFrame, ...]
+    event: SyncResult
+    expected_frames: int
 
 
 class LiveInspection:
@@ -47,7 +72,7 @@ class LiveInspection:
         recipe_path (Path): Selected recipe location.
         folder (Path): Unique output directory for this run.
         loader (Callable[[Path], Predictor]): Model loader; injectable for offline tests.
-        capacity (int): Queued frames, excluding the one in inference.
+        capacity (int): Queued cycles, excluding the one in inference.
         budget_bytes (int): Per-run evidence ceiling; exhaustion fails visibly.
         output_root (Path | None): Explicit results root; defaults to the recipe directory.
         setup_path (Path | None): Frozen run setup recorded before camera admission.
@@ -70,7 +95,7 @@ class LiveInspection:
         self.setup_path = setup_path
         self._setup_digest = file_digest(setup_path) if setup_path is not None else None
         self._loader = loader
-        self._jobs: Queue[tuple[Image, SyncResult]] = Queue(maxsize=capacity)
+        self._jobs: Queue[InspectionJob] = Queue(maxsize=capacity)
         self._failures: Queue[tuple[SyncResult, str]] = Queue(maxsize=128)
         self.results: Queue[CycleDetection] = Queue(maxsize=capacity * 2 + 2)
         self._stop = Event()
@@ -94,11 +119,29 @@ class LiveInspection:
             image (Image): Stable-return source pixels.
             event (SyncResult): Their exact cycle/frame/time identity.
         """
+        self._enqueue((CameraFrame(event.frame_id, event.timestamp, image),), event, 1)
+
+    def capture_frames(self, frames: tuple[CameraFrame, ...], event: SyncResult) -> None:
+        """Queue stable frames ending at the original inspection trigger."""
+        if (
+            not 1 <= len(frames) <= INSPECTION_FRAME_COUNT
+            or (frames[-1].frame_id, frames[-1].received_at) != (event.frame_id, event.timestamp)
+            or any(
+                before.frame_id >= after.frame_id or before.received_at >= after.received_at
+                for before, after in zip(frames, frames[1:], strict=False)
+            )
+        ):
+            self._reject(event, "Inspection frames did not match the cycle trigger")
+            return
+        self._enqueue(frames, event, INSPECTION_FRAME_COUNT)
+
+    def _enqueue(self, frames: tuple[CameraFrame, ...], event: SyncResult, expected_frames: int) -> None:
         if self._stop.is_set() or self.failure:
             self._reject(event, self.failure or "Inspection intake stopped")
             return
         try:
-            self._jobs.put_nowait((image.copy(), event))
+            owned = tuple(CameraFrame(frame.frame_id, frame.received_at, frame.image.copy()) for frame in frames)
+            self._jobs.put_nowait(InspectionJob(owned, event, expected_frames))
         except Full:
             self._reject(event, "Inference queue full; cycle uninspected")
 
@@ -145,11 +188,16 @@ class LiveInspection:
         result: DetectionResult | None,
         reason: str,
         *,
+        verdict: InspectionOutcome | None = None,
+        votes: tuple[FrameVote, ...] = (),
+        representative_frame_id: int | None = None,
         metadata_only: bool = False,
     ) -> Path:
         if not self._storage_ready:
             raise OSError("Inspection results directory unavailable; no evidence saved")
-        model_verdict = self.binding.verdict(result.score) if result is not None else InspectionOutcome.UNINSPECTED
+        model_verdict = verdict if verdict is not None else (
+            self.binding.verdict(result.score) if result is not None else InspectionOutcome.UNINSPECTED
+        )
         outcome = InspectionOutcome.UNINSPECTED if reason else model_verdict
         roi = self.binding.region.pixels(image) if image is not None else None
         files: dict[str, bytes] = {}
@@ -188,6 +236,8 @@ class LiveInspection:
             "score_saturated": result.score == 1.0 if result is not None else False,
             "outcome": outcome.value,
             "model_verdict": model_verdict.value,
+            "frame_votes": [asdict(vote) for vote in votes],
+            "representative_frame_id": representative_frame_id,
             "error": reason,
             "roi": list(roi) if roi is not None else None,
             "region": {name: getattr(self.binding.region, name) for name in ("left", "top", "width", "height")},
@@ -220,18 +270,83 @@ class LiveInspection:
         stage.rename(destination)
         return local_file(destination, record)
 
-    def _complete(self, image: Image | None, event: SyncResult, result: DetectionResult | None, reason: str) -> None:
+    def _complete(
+        self,
+        image: Image | None,
+        event: SyncResult,
+        result: DetectionResult | None,
+        reason: str,
+        *,
+        verdict: InspectionOutcome | None = None,
+        votes: tuple[FrameVote, ...] = (),
+        representative_frame_id: int | None = None,
+    ) -> None:
+        details = {
+            "verdict": verdict,
+            "votes": votes,
+            "representative_frame_id": representative_frame_id,
+        }
         evidence = None
         try:
-            evidence = self._evidence(image, event, result, reason)
+            evidence = self._evidence(image, event, result, reason, **details)
         except (OSError, ValueError, RuntimeError, cv2.error) as error:
             reason = f"{reason}; Evidence incomplete: {error}" if reason else f"Evidence incomplete: {error}"
             try:
-                evidence = self._evidence(image, event, result, reason, metadata_only=True)
+                evidence = self._evidence(image, event, result, reason, metadata_only=True, **details)
             except (OSError, ValueError, RuntimeError, cv2.error) as record_error:
                 reason = f"{reason}; Failure record not saved: {record_error}"
         if not self._cancel.is_set():
-            self._publish(CycleDetection(event, result, evidence, reason))
+            self._publish(CycleDetection(event, result, evidence, reason, verdict, representative_frame_id))
+
+    def _inspect(self, job: InspectionJob, settings: DetectionSettings, predictor: Predictor) -> None:
+        votes: list[FrameVote] = []
+        results: list[tuple[CameraFrame, DetectionResult, InspectionOutcome]] = []
+        for frame in job.frames:
+            if self._cancel.is_set():
+                break
+            try:
+                result = inspect_image(frame.image, settings, predictor)
+                verdict = self.binding.verdict(result.score)
+            except (OSError, ValueError, RuntimeError, cv2.error) as error:
+                votes.append(
+                    FrameVote(frame.frame_id, frame.received_at, None, InspectionOutcome.UNINSPECTED, str(error))
+                )
+            else:
+                votes.append(FrameVote(frame.frame_id, frame.received_at, result.score, verdict))
+                results.append((frame, result, verdict))
+
+        reason = ""
+        cycle_verdict = InspectionOutcome.UNINSPECTED
+        if self._cancel.is_set():
+            reason = "Inspection finalization deadline exceeded"
+        elif len(results) != job.expected_frames:
+            reason = (
+                f"Inspection needs {job.expected_frames} valid frames; got {len(results)}"
+                if job.expected_frames > 1 else votes[0].error
+            )
+        elif job.expected_frames == 1:
+            cycle_verdict = results[0][2]
+        else:
+            outcomes = [vote.verdict for vote in votes]
+            red = outcomes.count(InspectionOutcome.DEFECT)
+            if red >= 2:
+                cycle_verdict = InspectionOutcome.DEFECT
+            elif red == 0 and outcomes.count(InspectionOutcome.NO_DEFECT) >= 2:
+                cycle_verdict = InspectionOutcome.NO_DEFECT
+            else:
+                cycle_verdict = InspectionOutcome.NEEDS_REVIEW
+
+        # Display the strongest evidence for the verdict. A dissenting red explains a review.
+        matching = [item for item in results if item[2] == cycle_verdict]
+        candidates = matching if cycle_verdict in {InspectionOutcome.NO_DEFECT, InspectionOutcome.DEFECT} else results
+        frame = job.frames[-1]
+        result = None
+        if candidates:
+            frame, result, _ = max(candidates, key=lambda item: (item[1].score, item[0].frame_id))
+        self._complete(
+            frame.image, job.event, result, reason,
+            verdict=cycle_verdict, votes=tuple(votes), representative_frame_id=frame.frame_id,
+        )
 
     def _run(self) -> None:
         try:
@@ -275,25 +390,17 @@ class LiveInspection:
                     self._complete(None, event, None, reason)
                     continue
                 try:
-                    image, event = self._jobs.get(timeout=0.05)
+                    job = self._jobs.get(timeout=0.05)
                 except Empty:
                     if self._stop.is_set():
                         break
                     continue
                 if self._cancel.is_set():
-                    self._complete(image, event, None, "Inspection finalization deadline exceeded")
+                    self._complete(job.frames[-1].image, job.event, None, "Inspection finalization deadline exceeded")
                     continue
                 if self.failure or predictor is None:
-                    self._complete(image, event, None, self.failure)
+                    self._complete(job.frames[-1].image, job.event, None, self.failure)
                     continue
-                result = None
-                reason = ""
-                try:
-                    result = inspect_image(image, settings, predictor)
-                    if self._cancel.is_set():
-                        reason = "Inspection finalization deadline exceeded"
-                except (OSError, ValueError, RuntimeError, cv2.error) as error:
-                    reason = str(error)
-                self._complete(image, event, result, reason)
+                self._inspect(job, settings, predictor)
         finally:
             self.finished.set()

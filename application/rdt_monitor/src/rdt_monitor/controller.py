@@ -384,7 +384,10 @@ class MonitorController:
                 self.camera.start_trial(setup.recipe, **photo_options)
             else:
                 self.camera.start_trial(
-                    setup.recipe, capture=worker.capture, settling_region=setup.detector.region, **photo_options
+                    setup.recipe,
+                    inspection_capture=worker.capture_frames,
+                    settling_region=setup.detector.region,
+                    **photo_options,
                 )
         except RuntimeError:
             if photos is not None:
@@ -814,11 +817,13 @@ class MonitorController:
             or event != self._events.get(event.frame_id)
         ):
             raise ValueError("Live result has no matching cycle ticket; result rejected.")
-        outcome = (
-            worker.binding.verdict(detection.result.score)
-            if detection.result is not None
-            else InspectionOutcome.UNINSPECTED
-        )
+        outcome = detection.verdict
+        if outcome is None:
+            outcome = (
+                worker.binding.verdict(detection.result.score)
+                if detection.result is not None
+                else InspectionOutcome.UNINSPECTED
+            )
         evidence_saved = detection.evidence is not None and not detection.reason
         self.lifecycle.settle(ticket, outcome, evidence_saved=evidence_saved)
         self._failure_results[ticket.cycle] = (ticket, outcome, evidence_saved)

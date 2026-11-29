@@ -237,7 +237,10 @@ def test_model_worker_is_retained_if_camera_attachment_fails(source, recipe, tmp
     source.camera.attach_error = True
     calls = []
     worker = SimpleNamespace(
-        start=lambda: None, stop=lambda **kwargs: calls.append(kwargs), capture=lambda *args: None, finished=Event()
+        start=lambda: None,
+        stop=lambda **kwargs: calls.append(kwargs),
+        capture_frames=lambda *args: None,
+        finished=Event(),
     )
     with pytest.raises(RuntimeError, match="attachment failure"):
         source.start_camera_run(
@@ -260,7 +263,7 @@ def test_poll_admits_ticket_before_settling_queued_result(source, recipe, tmp_pa
         binding=bound.detector,
         start=lambda: None,
         stop=lambda **kwargs: None,
-        capture=lambda *args: None,
+        capture_frames=lambda *args: None,
         finished=Event(),
         results=Queue(maxsize=4),
         failure="",

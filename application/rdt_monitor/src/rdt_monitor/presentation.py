@@ -1390,7 +1390,9 @@ class MonitorViewModel(QObject):
                     InspectionOutcome.DEFECT: "defect",
                     InspectionOutcome.UNINSPECTED: "neutral",
                 }[update.verdict]
-                self._result_cycle, self._result_frame = update.ticket.cycle, update.ticket.frame_id
+                self._result_cycle = update.ticket.cycle
+                representative = update.detection.representative_frame_id
+                self._result_frame = update.ticket.frame_id if representative is None else representative
                 self._threshold, self._margin = f"{update.binding.threshold:.3f}", f"{update.binding.review_margin:.3f}"
                 self._score = f"{update.detection.result.score:.3f}" if update.detection.result is not None else "-"
                 self._score_detail = (

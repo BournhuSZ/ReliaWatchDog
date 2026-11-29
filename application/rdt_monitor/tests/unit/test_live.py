@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 import pytest
 
+from rdt_monitor.camera import CameraFrame
 from rdt_monitor.domain import SyncConfig, SyncResult, SyncState
 from rdt_monitor.lifecycle import InspectionOutcome
 from rdt_monitor.live import LiveInspection
@@ -114,6 +115,36 @@ def test_live_worker_uses_exact_pixels_and_commits_evidence(bound_recipe, score,
     original = cv2.imread(str(detection.evidence.parent / record["images"][0]))
     assert np.all(original[:, :, 0] == 7)
     assert np.all(images[0][:, :, 0] == 23)  # Predictor receives RGB ROI, not BGR or a later preview.
+
+
+@pytest.mark.parametrize("missing_frame", [True, False])
+def test_three_frame_inspection_requires_three_valid_votes(bound_recipe, missing_frame):
+    path, stored = bound_recipe
+
+    def predict(image):
+        if image[0, 0, 0] == 1:
+            raise ValueError("Injected frame failure")
+        return predictor(0.1).predict(image)
+
+    worker = LiveInspection(
+        stored.detector, path, path.parent / "run-test", loader=lambda _: SimpleNamespace(predict=predict)
+    )
+    frames = tuple(CameraFrame(i, i / 2, np.full((24, 32, 3), i, dtype=np.uint8)) for i in range(3))
+    if missing_frame:
+        frames = (frames[0], frames[2])
+    worker.start()
+    worker.capture_frames(frames, cycle(1))
+    worker.stop()
+    assert worker.finished.wait(5)
+    detection = worker.results.get_nowait()
+    assert detection.verdict == InspectionOutcome.UNINSPECTED
+    assert "got 2" in detection.reason
+    record = json.loads(detection.evidence.read_text(encoding="utf-8"))
+    assert record["outcome"] == InspectionOutcome.UNINSPECTED
+    assert [vote["frame_id"] for vote in record["frame_votes"]] == [frame.frame_id for frame in frames]
+    assert sum(vote["verdict"] == InspectionOutcome.NO_DEFECT for vote in record["frame_votes"]) == 2
+    if not missing_frame:
+        assert record["frame_votes"][1]["error"] == "Injected frame failure"
 
 
 def test_inference_overload_is_explicit_and_never_blocks_capture(bound_recipe):

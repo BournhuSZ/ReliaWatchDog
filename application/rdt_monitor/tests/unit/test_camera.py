@@ -82,7 +82,12 @@ def test_inspection_stability_rejects_slow_drift_and_resets_after_absence():
 
 def test_marker_return_waits_for_stable_roi_and_captures_exact_later_frame():
     recipe = ReplayRecipe(SyncConfig(1, 0.2, 5), Region(0, 0, 0.25, 0.25), Region(0.75, 0, 0.25, 0.25))
-    trial = MarkerTrial(recipe, settling_region=Region(0.25, 0.5, 0.5, 0.5))
+    bursts = []
+    trial = MarkerTrial(
+        recipe,
+        settling_region=Region(0.25, 0.5, 0.5, 0.5),
+        inspection_capture=lambda frames, event: bursts.append((frames, event)),
+    )
     captured = []
     trial.set_cycle_capture(lambda image, event: captured.append((image.copy(), event)))
     values = [(255, 100)] * 6 + [(0, 100)] + [(255, n) for n in (50, 100, 150, 100)] + [(255, 100)] * 6
@@ -100,6 +105,11 @@ def test_marker_return_waits_for_stable_roi_and_captures_exact_later_frame():
     assert event.frame_id >= 14
     assert event.reason == "Cycle complete / both marks returned; inspection queued"
     np.testing.assert_array_equal(image, frames[event.frame_id])
+    assert len(bursts) == 1
+    burst, burst_event = bursts[0]
+    assert burst_event == event
+    assert [frame.frame_id for frame in burst] == list(range(event.frame_id - 2, event.frame_id + 1))
+    assert all(np.all(frame.image[20:, 10:30] == 100) for frame in burst)
 
 
 @pytest.mark.parametrize("starts_present", [False, True])

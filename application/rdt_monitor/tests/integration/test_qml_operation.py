@@ -247,7 +247,7 @@ def wait_result(session):
     return result
 
 
-def bind_model(session, scores):
+def bind_model(session, scores, *, repeat_per_cycle=True):
     model = session.root / "model.xml"
     model.write_bytes(b"contract model")
     model.with_suffix(".bin").write_bytes(b"contract weights")
@@ -255,7 +255,7 @@ def bind_model(session, scores):
     save_inspection_recipe(
         path, StoredRecipe("A-001", session.recipe, 32, 24), model, Region(0.25, 0.25, 0.5, 0.5), 0.5
     )
-    score_values = iter(scores)
+    score_values = iter(score for score in scores for _ in range(3 if repeat_per_cycle else 1))
 
     def predict(image):
         score = next(score_values)
@@ -549,6 +549,29 @@ def test_exact_cycle_verdict_heatmap_evidence_and_latch_survive_later_normal(ope
     vm.setSpecimenId("A-003")
     assert not vm.roiSource and vm.status["verdictTone"] == "neutral"
     assert vm.status["defects"] == 1 and operation.controller.run_record.specimen_id == "A-002"
+
+
+def test_three_frame_votes_drive_cycle_verdict_and_evidence(operation):
+    vm = operation.monitor
+    bind_model(operation, [0.1, 0.2, 0.9, 0.9, 0.8, 0.1, 0.1, 0.2, 0.5], repeat_per_cycle=False)
+    vm.startInspection()
+    for expected_tone, expected_defects, representative_offset in (
+        ("review", 0, 0),
+        ("defect", 1, -2),
+        ("normal", 1, -1),
+    ):
+        trigger = complete_cycle(operation)
+        detection = wait_result(operation)
+        assert vm.status["verdictTone"] == expected_tone
+        assert vm.status["defects"] == expected_defects
+        record = json.loads(detection.evidence.read_text(encoding="utf-8"))
+        assert record["outcome"] == detection.verdict
+        assert record["frame_id"] == trigger.frame_id
+        assert record["representative_frame_id"] == trigger.frame_id + representative_offset
+        assert vm.status["resultFrame"] == record["representative_frame_id"]
+        vote_frames = [vote["frame_id"] for vote in record["frame_votes"]]
+        assert vote_frames == list(range(trigger.frame_id - 2, trigger.frame_id + 1))
+    assert vm.status["inspected"] == 3
 
 
 @pytest.mark.parametrize("score", [0.1, 0.9])

@@ -21,6 +21,8 @@ from rdt_monitor.domain import MarkerState, Observation, SyncResult, SyncState
 from rdt_monitor.replay import Image, Region, ReplayRecipe
 from rdt_monitor.synchronization import CycleSynchronizer
 
+INSPECTION_FRAME_COUNT = 3
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,6 +59,11 @@ class InspectionStability:
     def reset(self) -> None:
         """Forget the prior position when either marker is not positively present."""
         self._anchor = None
+
+    @property
+    def stable_since(self) -> float:
+        """Return the timestamp of the current stability anchor."""
+        return self._since
 
     def ready(self, image: Image, timestamp: float) -> bool:
         """Check drift against the beginning of a stable window, not only the last frame."""
@@ -175,6 +182,7 @@ class MarkerTrial:
         event_capacity (int): Maximum pending cycle/position events.
         settling_region (Region | None): Optional inspection ROI that must settle before capture.
         photo_capture: Optional consumer of the exact completed-cycle camera frame.
+        inspection_capture: Optional consumer of the frames in the inspection window.
 
     Raises:
         ValueError: If event capacity is not a positive integer.
@@ -187,6 +195,7 @@ class MarkerTrial:
         *,
         settling_region: Region | None = None,
         photo_capture: Callable[[Image, SyncResult], None] | None = None,
+        inspection_capture: Callable[[tuple[CameraFrame, ...], SyncResult], None] | None = None,
     ) -> None:
         if isinstance(event_capacity, bool) or not isinstance(event_capacity, int) or event_capacity < 1:
             raise ValueError("Event capacity must be a positive integer")
@@ -198,6 +207,8 @@ class MarkerTrial:
         self._lock = Lock()
         self._cycle_capture: Callable[[Image, SyncResult], None] | None = None
         self._photo_capture = photo_capture
+        self._inspection_capture = inspection_capture
+        self._inspection_frames: deque[CameraFrame] = deque(maxlen=INSPECTION_FRAME_COUNT)
         self._stop_requested = Event()
         self._stopped = Event()
         self._paused = False
@@ -252,6 +263,7 @@ class MarkerTrial:
             observed_cycles=observed_cycles,
         )
         self._result = None
+        self._inspection_frames.clear()
         if self._stability is not None:
             self._stability.reset()
 
@@ -262,6 +274,8 @@ class MarkerTrial:
             try:
                 self._cycle_capture = None
                 self._photo_capture = None
+                self._inspection_capture = None
+                self._inspection_frames.clear()
                 self._stopped.set()
             finally:
                 self._lock.release()
@@ -309,6 +323,8 @@ class MarkerTrial:
                 if self._stop_requested.is_set():
                     self._cycle_capture = None
                     self._photo_capture = None
+                    self._inspection_capture = None
+                    self._inspection_frames.clear()
                     self._stopped.set()
 
     def _observe_locked(self, frame: CameraFrame, timing_detail: Callable[[], str] | None) -> None:
@@ -329,10 +345,17 @@ class MarkerTrial:
             if self._stability is not None:
                 if marker == MarkerState.PRESENT and position == MarkerState.PRESENT:
                     settling = not self._stability.ready(frame.image, frame.received_at)
+                    if self._inspection_capture is not None:
+                        while self._inspection_frames and (
+                            self._inspection_frames[0].received_at < self._stability.stable_since
+                        ):
+                            self._inspection_frames.popleft()
+                        self._inspection_frames.append(frame)
                     if settling:
                         position = MarkerState.AMBIGUOUS
                 else:
                     self._stability.reset()
+                    self._inspection_frames.clear()
             observation = Observation(
                 frame.frame_id,
                 frame.received_at,
@@ -347,7 +370,7 @@ class MarkerTrial:
             self._result = self._synchronizer.invalidate(observation, f"Marker recognition failed: {error}")
             raise SynchronizationFault(self._result.reason) from error
         result = self._synchronizer.observe(observation)
-        if result.inspection_ready and self._cycle_capture is not None:
+        if result.inspection_ready and (self._cycle_capture is not None or self._inspection_capture is not None):
             result = replace(result, reason="Cycle complete / both marks returned; inspection queued")
         if settling and result.state != SyncState.LOST:
             result = replace(result, reason="Both marks visible / waiting for inspection ROI to settle")
@@ -369,6 +392,9 @@ class MarkerTrial:
             self._photo_capture(frame.image, result)
         if result.inspection_ready and self._cycle_capture is not None:
             self._cycle_capture(frame.image, result)
+        if result.inspection_ready and self._inspection_capture is not None:
+            self._inspection_capture(tuple(self._inspection_frames), result)
+            self._inspection_frames.clear()
 
 
 class CameraPreview:
@@ -429,6 +455,7 @@ class CameraPreview:
         *,
         settling_region: Region | None = None,
         photo_capture: Callable[[Image, SyncResult], None] | None = None,
+        inspection_capture: Callable[[tuple[CameraFrame, ...], SyncResult], None] | None = None,
     ) -> None:
         """Start synchronization explicitly, replacing only an already-faulted session.
 
@@ -437,6 +464,7 @@ class CameraPreview:
             capture (Callable[[Image, SyncResult], None] | None): Consumer attached before the first observation.
             settling_region (Region | None): Optional inspection ROI that must settle before capture.
             photo_capture: Optional consumer of the exact completed-cycle camera frame.
+            inspection_capture: Optional consumer of the frames in the inspection window.
 
         Raises:
             RuntimeError: If capture is not healthy or synchronization is already active.
@@ -452,7 +480,10 @@ class CameraPreview:
                 raise RuntimeError(
                     "Synchronization is already active; stop or reconnect before starting another session"
                 )
-            self._trial = MarkerTrial(recipe, settling_region=settling_region, photo_capture=photo_capture)
+            self._trial = MarkerTrial(
+                recipe, settling_region=settling_region, photo_capture=photo_capture,
+                inspection_capture=inspection_capture,
+            )
             self._trial.set_cycle_capture(capture)
 
     def stop_trial(self) -> MarkerTrial | None:
