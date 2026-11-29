@@ -1123,6 +1123,8 @@ class MonitorViewModel(QObject):
             run_mode = f"Count and inspect · {inspection_mode} · Unqualified inspection"
         else:
             run_mode = "Counting and saving image" if photos is not None else "Counting only"
+            if photos is not None and choice.recipe.position_ink_min is not None:
+                run_mode += f" · Position mark ink minimum {choice.recipe.position_ink_min:.1%}"
         photo_detail = f" · Cycle photos: {photos.folder.name}" if photos is not None else ""
         exposure_mode, exposure_time = self._camera_capture[2:]
         exposure = ("Driver setting", "Automatic", f"Manual {CAMERA_EXPOSURE_LABELS[exposure_time]}")[exposure_mode]
@@ -1337,6 +1339,15 @@ class MonitorViewModel(QObject):
                 )
             if update.error:
                 self._notice = update.error
+            elif observation.position_ink_rejected:
+                self._mark_return_warning = observation.reason
+                self.events.append(
+                    "Position mark ink check rejected",
+                    observation.reason,
+                    run_id,
+                    frame_id=observation.frame_id,
+                    severity="warning",
+                )
             elif observation.cycle_started:
                 self._mark_return_warning = ""
                 if observation.missing_return_marks:

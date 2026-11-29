@@ -1,5 +1,6 @@
 """Deterministic, fail-closed synchronization driven by visible marker transitions."""
 
+from collections.abc import Callable
 from math import isfinite
 
 from rdt_monitor.domain import MarkerState, Observation, SyncConfig, SyncResult, SyncState
@@ -40,11 +41,14 @@ class CycleSynchronizer:
         self._fault_detail = ""
         self._recoverable = False
 
-    def observe(self, observation: Observation) -> SyncResult:
+    def observe(
+        self, observation: Observation, *, position_ink_rejection: Callable[[], str] | None = None
+    ) -> SyncResult:
         """Consume a source observation without permitting silent resynchronization.
 
         Args:
             observation (Observation): Next frame in source order.
+            position_ink_rejection: Optional final return check yielding a rejection reason.
 
         Returns:
             SyncResult: Cycle/position events or a latched unknown-coverage fault.
@@ -150,8 +154,10 @@ class CycleSynchronizer:
             self._checkpoint_armed = [False] * self._checkpoints
             self._motion_started_at = None
             self._cycle_reference = observation.timestamp
-            self.observed_cycles += 1
             self.state = SyncState.TRACKING
+            if position_ink_rejection is not None and (reason := position_ink_rejection()):
+                return self._result(observation, reason=reason, position_ink_rejected=True)
+            self.observed_cycles += 1
             missing = tuple(
                 number
                 for number, _ in observation.return_checks
@@ -225,6 +231,7 @@ class CycleSynchronizer:
         reason: str = "",
         *,
         missing_return_marks: tuple[int, ...] = (),
+        position_ink_rejected: bool = False,
     ) -> SyncResult:
         return SyncResult(
             observation.frame_id,
@@ -238,4 +245,5 @@ class CycleSynchronizer:
             missing_return_marks=missing_return_marks,
             recoverable=self._recoverable,
             baseline_ready=self._baseline_seen and self.state != SyncState.LOST,
+            position_ink_rejected=position_ink_rejected,
         )

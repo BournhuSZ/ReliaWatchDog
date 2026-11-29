@@ -7,6 +7,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from importlib import import_module, util
 from math import isfinite
 from pathlib import Path
@@ -367,7 +368,11 @@ class MarkerTrial:
             observation = Observation(frame.frame_id, frame.received_at, MarkerState.AMBIGUOUS, False)
             self._result = self._synchronizer.invalidate(observation, f"Marker recognition failed: {error}")
             raise SynchronizationFault(self._result.reason) from error
-        result = self._synchronizer.observe(observation)
+        minimum = self.recipe.position_ink_min
+        check_ink = None
+        if self._photo_capture is not None and self._stability is None and minimum is not None:
+            check_ink = partial(self._position_ink_rejection, frame.image, minimum)
+        result = self._synchronizer.observe(observation, position_ink_rejection=check_ink)
         if result.inspection_ready and (self._cycle_capture is not None or self._inspection_capture is not None):
             result = replace(result, reason="Cycle complete / both marks returned; inspection queued")
         if settling and result.state != SyncState.LOST:
@@ -376,7 +381,7 @@ class MarkerTrial:
             result = replace(
                 result, fault_detail=" · ".join(filter(None, (result.fault_detail, "Inspection ROI settling")))
             )
-        if result.cycle_started or result.inspection_ready:
+        if result.cycle_started or result.inspection_ready or result.position_ink_rejected:
             try:
                 self.events.put_nowait(result)
             except Full:
@@ -393,6 +398,19 @@ class MarkerTrial:
         if result.inspection_ready and self._inspection_capture is not None:
             self._inspection_capture(tuple(self._inspection_frames), result)
             self._inspection_frames.clear()
+
+    def _position_ink_rejection(self, image: Image, minimum: float) -> str:
+        suffix = " · Cycle not counted; photo not saved"
+        reference = self.recipe.position_appearance
+        if reference is None:
+            return f"Position mark ink check unavailable: no reference{suffix}"
+        try:
+            score, arm = reference.ink_retention(image, self.recipe.position)
+        except (ValueError, cv2.error) as error:
+            return f"Position mark ink check unavailable: {error}{suffix}"
+        if score < minimum:
+            return f"Position mark ink check failed: {arm} arm {score:.1%} retained; minimum {minimum:.1%}{suffix}"
+        return ""
 
 
 class CameraPreview:

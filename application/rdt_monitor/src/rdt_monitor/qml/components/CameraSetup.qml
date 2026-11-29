@@ -66,6 +66,45 @@ Popup {
         }
         RowLayout {
             Layout.fillWidth: true
+            visible: popup.setup.status.runMode === "count_and_save"
+            enabled: !popup.setup.status.calibrating
+            CheckBox {
+                id: checkPositionInk
+                objectName: "setupCheckPositionInk"
+                text: qsTr("Check Position mark ink")
+                checked: popup.setup.status.values.checkPositionInk === true
+                enabled: checked || popup.setup.status.values.recognition === "appearance"
+                onClicked: popup.setup.editField("checkPositionInk", checked)
+            }
+            Label {
+                visible: checkPositionInk.checked
+                text: qsTr("Minimum retained (%)")
+                color: popup.theme.secondary
+            }
+            EntryField {
+                objectName: "setupPositionInkMinimum"
+                visible: checkPositionInk.checked
+                theme: popup.theme
+                Layout.preferredWidth: 64
+                text: String(popup.setup.status.values.positionInkMinimum ?? "")
+                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                Accessible.name: qsTr("Minimum Position mark ink retained, percent")
+                onTextEdited: popup.setup.editField("positionInkMinimum", text)
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: checkPositionInk.checked && !!popup.setup.status.positionInkPreview
+                text: qsTr("Frozen frame: %1").arg(popup.setup.status.positionInkPreview)
+                wrapMode: Text.WordWrap
+                color: popup.theme.secondary
+            }
+            HelpButton {
+                topic: qsTr("Position mark ink")
+                helpText: qsTr("Capture the intact dark cross as the Position reference. Save the minimum retained ink for the weakest arm in the recipe. Count + photo skips a cycle if an arm falls below this minimum.")
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 12
             ColumnLayout {

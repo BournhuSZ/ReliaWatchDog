@@ -638,6 +638,11 @@ class MonitorController:
                 event = source.events.get_nowait()
             except Empty:
                 break
+            if event.position_ink_rejected:
+                try:
+                    self._record_position_ink_rejection(event)
+                except (OSError, RuntimeError, ValueError) as error:
+                    event = replace(event, reason=f"{event.reason} · Could not write rejection log: {error}")
             try:
                 updates.append(ObservationUpdate(event, self.observe(event, source_draining=draining)))
             except (RuntimeError, ValueError) as error:
@@ -645,6 +650,21 @@ class MonitorController:
                 self.lifecycle.coverage_lost(reason)
                 updates.append(ObservationUpdate(event, error=str(error)))
         return tuple(updates)
+
+    def _record_position_ink_rejection(self, event: SyncResult) -> None:
+        if self.run_output_folder is None or self.run_record is None:
+            return
+        path = local_file(self.run_output_folder, "marker-rejections.jsonl")
+        record = {
+            "recorded_utc": datetime.now(UTC).isoformat(),
+            "run_id": self.run_record.run_id,
+            "frame_id": event.frame_id,
+            "received_at": event.timestamp,
+            "observed_cycles": event.observed_cycles,
+            "reason": event.reason,
+        }
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
 
     def poll_stopping(self, now: float) -> SourcePoll:
         """Drain accepted cycles before stopping inference or releasing the device.

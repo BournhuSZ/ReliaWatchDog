@@ -903,6 +903,7 @@ class ReplaySettings(QDialog):
             synchronization=synchronization,
             marker_appearance=None,
             position_appearance=None,
+            position_ink_min=None,
         )
         if self.recognition_mode is not None and self.recognition_mode.currentIndex() == 0:
             if self.preview is None:
@@ -916,7 +917,12 @@ class ReplaySettings(QDialog):
                 source = pixels.reshape(converted.height(), converted.width(), 3)
                 marker_reference = MarkerAppearance.capture(source, regions[0])
                 position_reference = MarkerAppearance.capture(source, regions[1])
-            candidate = replace(candidate, marker_appearance=marker_reference, position_appearance=position_reference)
+            candidate = replace(
+                candidate,
+                marker_appearance=marker_reference,
+                position_appearance=position_reference,
+                position_ink_min=self.recipe.position_ink_min,
+            )
         return candidate
 
     def _validate(self) -> None:

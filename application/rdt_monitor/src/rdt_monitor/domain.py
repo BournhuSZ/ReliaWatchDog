@@ -88,6 +88,7 @@ class SyncResult:
         reason (str): Operator-readable explanation, including a fault cause if present.
         fault_detail (str): Captured context for a synchronization fault.
         camera_timing (str): Two-frame camera diagnostic for the event log.
+        position_ink_rejected (bool): An otherwise complete cycle rejected by the Position mark check.
     """
 
     frame_id: int
@@ -102,6 +103,7 @@ class SyncResult:
     missing_return_marks: tuple[int, ...] = ()
     recoverable: bool = False
     baseline_ready: bool = False
+    position_ink_rejected: bool = False
 
 
 @dataclass(frozen=True)

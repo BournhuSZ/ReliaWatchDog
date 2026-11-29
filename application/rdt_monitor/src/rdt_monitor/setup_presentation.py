@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from rdt_monitor.presentation import FrameProvider
     from rdt_monitor.replay import Image
 
+DEFAULT_POSITION_INK_PERCENT = 55
+
 
 class SetupModel(QObject):
     """Edit one owned frozen frame without changing the live controller.
@@ -72,6 +74,7 @@ class SetupModel(QObject):
         self._choice: SetupChoice | None = None
         self._calibration = None
         self._calibration_message = ""
+        self._position_ink_preview = ""
 
     @Property("QVariantMap", notify=changed)
     def status(self) -> dict[str, object]:
@@ -143,6 +146,7 @@ class SetupModel(QObject):
             bound=detector is not None,
             inspect=inspect,
             inspectionFrames=self._inspection_frames,
+            positionInkPreview=self._position_ink_preview,
             runMode="count_and_inspect" if inspect else "count_and_save" if self._save_cycle_photos else "count_only",
             detector=f"Model SHA-256: {detector.model_sha256}\nTraining ROI and model are fixed by the family recipe."
             if detector
@@ -178,6 +182,8 @@ class SetupModel(QObject):
             recipeName="",
             notes="",
             recognition="appearance",
+            checkPositionInk=False,
+            positionInkMinimum=DEFAULT_POSITION_INK_PERCENT,
             threshold=0.5,
             margin=0.05,
         )
@@ -259,6 +265,12 @@ class SetupModel(QObject):
             recipeName=stored.profile.name if stored.profile else path.stem,
             notes=stored.profile.notes if stored.profile else "",
             recognition="appearance" if stored.recipe.marker_appearance else "brightness",
+            checkPositionInk=stored.recipe.position_ink_min is not None,
+            positionInkMinimum=(
+                round(100 * stored.recipe.position_ink_min, 6)
+                if stored.recipe.position_ink_min is not None
+                else DEFAULT_POSITION_INK_PERCENT
+            ),
             threshold=stored.detector.threshold if stored.detector else 0.5,
             margin=stored.detector.review_margin if stored.detector else 0.05,
         )
@@ -306,6 +318,16 @@ class SetupModel(QObject):
                 )
         elif self._values["recognition"] != "brightness":
             raise ValueError("Choose appearance or legacy brightness recognition")
+        if self._values["checkPositionInk"]:
+            if recipe.position_appearance is None:
+                raise ValueError("Position ink checking requires appearance recognition")
+            try:
+                minimum = float(self._values["positionInkMinimum"]) / 100
+            except (TypeError, ValueError) as error:
+                raise ValueError("Enter a Position ink minimum above 0 and at most 100%") from error
+            recipe = replace(recipe, position_ink_min=minimum)
+            score, arm = recipe.position_appearance.ink_retention(self._source, recipe.position)
+            self._position_ink_preview = f"{score:.1%} retained on the {arm} arm"
         recipe = replace(recipe, checkpoints=tuple(checkpoints))
         detector = self._selection[0].detector if self._selection else None
         if detector is not None:
@@ -354,6 +376,7 @@ class SetupModel(QObject):
 
     def _update(self) -> None:
         self._validation = self._use_error = ""
+        self._position_ink_preview = ""
         if self._open:
             try:
                 candidate = self._candidate()

@@ -57,6 +57,7 @@ def parse_settings(values: dict[str, object], original: ReplayRecipe) -> ReplayR
             brightness=integers["brightness"],
             marker_appearance=None,
             position_appearance=None,
+            position_ink_min=None,
         )
     except (KeyError, TypeError, OverflowError) as error:
         raise ValueError("Provide both X/Y/width/height regions and all replay timing/brightness values") from error

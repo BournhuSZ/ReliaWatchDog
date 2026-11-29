@@ -130,15 +130,22 @@ class MarkerAppearance:
         Raises:
             ValueError: If the selected region has no source pixels.
         """
+        score, _, _ = self._matched_patches(image, region, align=False)
+        return score
+
+    def _matched_patches(
+        self, image: Image, region: Region, *, align: bool
+    ) -> tuple[float, NDArray[np.uint8], NDArray[np.uint8]]:
         left, top, right, bottom = region.pixels(image)
         gray = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
         observed = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
         reference = np.asarray(self.pixels, dtype=np.uint8).reshape(32, 32)
         if float(observed.std()) < max(1, float(reference.std()) * 0.4):
-            return 0
+            return 0, reference, observed
         score = float(cv2.matchTemplate(observed, reference, cv2.TM_CCOEFF_NORMED)[0, 0])
-        if isfinite(score) and score >= 0.8:
-            return min(1, score)
+        if not align and isfinite(score) and score >= 0.8:
+            return min(1, score), reference, observed
+        best_reference, best_observed = reference, observed
         for angle in (-15, 0, 15):
             for scale in (0.9, 1.0, 1.1):
                 transform = cv2.getRotationMatrix2D((15.5, 15.5), angle, scale)
@@ -156,9 +163,47 @@ class MarkerAppearance:
                     max(0, -shift_y) : min(32, 32 - shift_y), max(0, -shift_x) : min(32, 32 - shift_x)
                 ]
                 candidate = float(cv2.matchTemplate(observed_overlap, reference_overlap, cv2.TM_CCOEFF_NORMED)[0, 0])
-                if isfinite(candidate):
-                    score = max(score, candidate)
-        return max(0, min(1, score)) if isfinite(score) else 0
+                if isfinite(candidate) and candidate > score:
+                    score = candidate
+                    best_reference, best_observed = reference_overlap, observed_overlap
+        return (max(0, min(1, score)) if isfinite(score) else 0), best_reference, best_observed
+
+    def ink_retention(self, image: Image, region: Region) -> tuple[float, str]:
+        """Measure the weakest arm's retained dark contrast on an aligned cross.
+
+        Returns:
+            The lowest fraction of reference contrast retained and that arm's name.
+
+        Raises:
+            ValueError: If the reference does not provide four usable dark arms.
+        """
+        _, reference, observed = self._matched_patches(image, region, align=True)
+        reference = reference.astype(np.float32)
+        reference_background = float(np.percentile(reference, 80))
+        reference_darkness = reference_background - reference
+        ink = reference_darkness >= max(15.0, float(np.percentile(reference_darkness, 90)) * 0.4)
+        background = reference_darkness <= 8
+        if np.count_nonzero(ink) < 32 or np.count_nonzero(background) < 16:
+            raise ValueError("Use an intact dark cross on a light background as the Position mark reference")
+        yy, xx = np.indices(reference.shape)
+        x = xx - xx[ink].mean()
+        y = yy - yy[ink].mean()
+        horizontal = np.abs(x) >= np.abs(y)
+        arms = (
+            ("left", ink & horizontal & (x < 0)),
+            ("right", ink & horizontal & (x >= 0)),
+            ("top", ink & ~horizontal & (y < 0)),
+            ("bottom", ink & ~horizontal & (y >= 0)),
+        )
+        observed_background = float(np.median(observed[background]))
+        observed_darkness = observed_background - observed.astype(np.float32)
+        scores = []
+        for name, area in arms:
+            if np.count_nonzero(area) < 8:
+                raise ValueError("Position mark reference must contain four visible dark arms")
+            retained = np.clip(observed_darkness[area] / reference_darkness[area], 0, 1)
+            scores.append((float(retained.mean()), name))
+        return min(scores)
 
 
 @dataclass(frozen=True)
@@ -187,6 +232,7 @@ class ReplayRecipe:
         marker_appearance (MarkerAppearance | None): Captured start-mark reference;
             None uses diagnostic brightness mode.
         position_appearance (MarkerAppearance | None): Captured inspection-position mark reference.
+        position_ink_min (float | None): Minimum contrast retained per arm in photo mode.
 
     Raises:
         ValueError: If brightness or bright-fraction limits are invalid.
@@ -201,6 +247,7 @@ class ReplayRecipe:
     marker_appearance: MarkerAppearance | None = None
     position_appearance: MarkerAppearance | None = None
     checkpoints: tuple[MarkerCheckpoint, ...] = ()
+    position_ink_min: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.brightness <= 255:
@@ -211,6 +258,12 @@ class ReplayRecipe:
             raise ValueError("Capture both start and position mark references")
         if len(self.checkpoints) > MAX_CHECKPOINTS:
             raise ValueError("A recipe supports up to five marks")
+        if self.position_ink_min is not None and (
+            self.position_appearance is None
+            or isinstance(self.position_ink_min, bool)
+            or not 0 < self.position_ink_min <= 1
+        ):
+            raise ValueError("Position ink checking needs an appearance reference and a threshold above 0 and at most 1")
 
     def classify(self, image: Image, region: Region) -> MarkerState:
         """Classify captured appearance or legacy brightness; uncertainty is not absence.

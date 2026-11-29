@@ -305,6 +305,8 @@ def save_recipe(path: Path, stored: StoredRecipe) -> None:
     document.pop("specimen")
     if not stored.recipe.checkpoints:
         document["recipe"].pop("checkpoints")
+    if stored.recipe.position_ink_min is None:
+        document["recipe"].pop("position_ink_min")
     if stored.recipe.marker_appearance is None:
         document["recipe"].pop("marker_appearance")
         document["recipe"].pop("position_appearance")
@@ -422,6 +424,8 @@ def _marker_settings(raw: object, *, has_appearance: bool) -> ReplayRecipe:
         fields |= {"marker_appearance", "position_appearance"}
     if isinstance(raw, dict) and "checkpoints" in raw:
         fields.add("checkpoints")
+    if isinstance(raw, dict) and "position_ink_min" in raw:
+        fields.add("position_ink_min")
     settings = _object(raw, fields)
     raw_checkpoints = settings.get("checkpoints", [])
     if not isinstance(raw_checkpoints, (tuple, list)) or len(raw_checkpoints) > MAX_CHECKPOINTS:
@@ -449,6 +453,7 @@ def _marker_settings(raw: object, *, has_appearance: bool) -> ReplayRecipe:
         marker_appearance=_appearance(settings["marker_appearance"]) if has_appearance else None,
         position_appearance=_appearance(settings["position_appearance"]) if has_appearance else None,
         checkpoints=tuple(checkpoints),
+        position_ink_min=_number(settings["position_ink_min"]) if settings.get("position_ink_min") is not None else None,
     )
 
 
@@ -461,6 +466,8 @@ def parse_confirmed_marker_setup(raw: object) -> StoredRecipe:
               "marker_appearance", "position_appearance"}
     if isinstance(document["recipe"], dict) and "checkpoints" in document["recipe"]:
         fields.add("checkpoints")
+    if isinstance(document["recipe"], dict) and "position_ink_min" in document["recipe"]:
+        fields.add("position_ink_min")
     settings = _object(document["recipe"], fields)
     has_appearance = settings["marker_appearance"] is not None or settings["position_appearance"] is not None
     if not has_appearance:
@@ -490,8 +497,10 @@ def specimen_setup(
         StoredRecipe: Frozen setup retaining the exact detector and family binding.
 
     Raises:
-        ValueError: If technical synchronization changes have not been saved as a new recipe revision.
+        ValueError: If technical synchronization or ink-check changes have not been saved.
     """
+    if recipe.position_ink_min != original.recipe.position_ink_min:
+        raise ValueError("Save a recipe revision or update the current recipe before using the changed ink check")
     unchanged = replace(
         recipe,
         marker=original.recipe.marker,
