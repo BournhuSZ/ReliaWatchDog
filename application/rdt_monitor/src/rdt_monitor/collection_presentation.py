@@ -59,9 +59,11 @@ class CollectionModel(QObject):
         self.owner = owner
         self.provider = provider
         self.dialogs: MonitorDialogs | None = None
-        training_python = Path(__file__).resolve().parents[4] / ".venv/Scripts/python.exe"
+        checkout = Path(__file__).resolve().parents[4]
+        training_python = checkout / ".venv/Scripts/python.exe"
+        collection_base = checkout if (checkout / "application/rdt_monitor/pyproject.toml").is_file() else Path.cwd()
         self._values = dict(
-            folder=str(Path.cwd() / "datasets/rdt-candidates"),
+            folder=str(collection_base / "datasets/rdt-candidates"),
             python=str(training_python if training_python.is_file() else Path(sys.executable)),
             mode="manual",
             target=30,
@@ -913,11 +915,14 @@ class CollectionModel(QObject):
         except (OSError, ValueError, TypeError, UnicodeError, RuntimeError) as error:
             self._state = "Unknown / training failed or cancelled; no model activated"
             self._training_phase = "Training failed or cancelled"
-            self._error = (
-                "Training failed or was cancelled; inspect the log"
-                if code != 0 or status != QProcess.ExitStatus.NormalExit
-                else str(error)
-            )
+            if not self._training_cancel_requested and "[WinError 206]" in self._log:
+                self._error = "Windows training path is too long. Load the reviewed collection from a shorter folder."
+            else:
+                self._error = (
+                    "Training failed or was cancelled; inspect the log"
+                    if code != 0 or status != QProcess.ExitStatus.NormalExit
+                    else str(error)
+                )
         self._refresh_training_digest()
         self.refresh()
 
