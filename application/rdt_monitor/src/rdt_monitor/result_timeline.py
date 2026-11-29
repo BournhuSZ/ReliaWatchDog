@@ -305,6 +305,32 @@ class ResultTimeline(QObject):
         """Stop updating the history view while the window is closed."""
         self._filters = None
 
+    def _saved_representative_frame(self, row: dict) -> int | None:
+        """Read the image frame from a historical result within this results directory."""
+        evidence = row.get("evidence")
+        if not evidence or row.get("score") in ("", None):
+            return None
+        path = Path(evidence)
+        try:
+            if path.name != "result.json" or not path.resolve(strict=True).is_relative_to(self.root):
+                return None
+            with local_file(path.parent, path.name).open("rb") as stream:
+                content = stream.read(65537)
+            if len(content) > 65536:
+                return None
+            metadata = json.loads(content)
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get("run_id") != row.get("run")
+                or metadata.get("cycle") != row.get("cycle")
+                or metadata.get("frame_id") != row.get("frame")
+            ):
+                return None
+            frame = metadata.get("representative_frame_id", metadata.get("frame_id"))
+            return frame if type(frame) is int and frame >= 0 else None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     def _update_history(self) -> None:
         records = (self._archive or []) + self._current + list(self._cycle_photos.values())
         latest = max(records, key=lambda row: (row["time"], row["sequence"]), default={})
@@ -329,8 +355,12 @@ class ResultTimeline(QObject):
                 and (not uut or (row.get("uut") or row.get("specimen")) == uut)
                 and (not failures_only or row.get("verdict") == "Defect detected")
             ]
+        rows = nlargest(self.display_limit, matches, key=lambda row: (row["time"], row["sequence"]))
+        for row in rows:
+            if not row.get("cyclePhoto") and "representativeFrame" not in row:
+                row["representativeFrame"] = self._saved_representative_frame(row)
         self._history = dict(
-            rows=nlargest(self.display_limit, matches, key=lambda row: (row["time"], row["sequence"])),
+            rows=rows,
             count=len(records),
             matched=len(matches),
             latestRun=latest.get("run") or "",

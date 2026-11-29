@@ -558,7 +558,7 @@ def test_timeline_previews_selected_evidence_and_keeps_it_during_updates(applica
     result = dict(run="run-1", specimen="Specimen 1", score=0.25)
     monitor.timeline.append(
         dict(
-            result, cycle=1, frame=101, verdict="No defect detected",
+            result, cycle=1, frame=101, representativeFrame=100, verdict="No defect detected",
             evidence=str(evidence), family="Family A", uut="A",
         )
     )
@@ -584,7 +584,7 @@ def test_timeline_previews_selected_evidence_and_keeps_it_during_updates(applica
         assert roi.property("source").toString() == monitor.roiSource
         click(root, previous)
         assert roi.property("source").toString().startswith("image://frames/historicalRoi/")
-        assert root.findChild(QQuickItem, "inspectionRoiDetail").property("text") == "Frame 101"
+        assert root.findChild(QQuickItem, "inspectionRoiDetail").property("text") == "Cycle 1 · Frame 100"
         click(root, map_button)
         assert roi.property("source").toLocalFile() == (folder / "roi.png").as_posix()
         click(root, following)

@@ -267,8 +267,11 @@ Window {
                         ? qsTr("Counting and saving image") : qsTr("Count and inspect")
                     readonly property string heading: qsTr("%1 · Cycle %2 · %3")
                         .arg(modelData.localTime).arg(modelData.cycle).arg(resultLabel)
+                    readonly property string frameLabel: qsTr("Frame %1")
+                        .arg((modelData.cyclePhoto ? modelData.frame : modelData.representativeFrame) ?? "—")
                     readonly property string details: [
-                        modelData.cyclePhoto ? qsTr("Frame %1").arg(modelData.frame)
+                        frameLabel,
+                        modelData.cyclePhoto ? ""
                             : qsTr("Score %1").arg(modelData.score === "" ? "—" : Number(modelData.score).toFixed(3)),
                         modelData.family,
                         modelData.uut,
@@ -280,11 +283,11 @@ Window {
                     implicitHeight: 41
                     padding: 4
                     highlighted: timeline.selectedIndex === index
-                    Accessible.name: qsTr("%1 · %2").arg(heading).arg(modeLabel)
+                    Accessible.name: qsTr("%1 · %2 · %3").arg(heading).arg(frameLabel).arg(modeLabel)
                     Accessible.checkable: true
                     Accessible.checked: highlighted
                     ToolTip.visible: hovered && detailsLabel.truncated
-                    ToolTip.text: Accessible.name + "\n" + details
+                    ToolTip.text: qsTr("%1 · %2\n%3").arg(heading).arg(modeLabel).arg(details)
                     onClicked: timeline.selectResult(index)
                     Keys.onUpPressed: if (index > 0) {
                         timeline.selectResult(index - 1)

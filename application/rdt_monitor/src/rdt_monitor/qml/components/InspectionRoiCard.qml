@@ -11,6 +11,8 @@ Panel {
     ).sort((first, second) => first.cycle - second.cycle)
     readonly property int selectedIndex: earlierResults.findIndex(row => row.sequence === selectedSequence)
     readonly property var selectedResult: selectedIndex >= 0 ? earlierResults[selectedIndex] : null
+    readonly property int displayedCycle: selectedResult ? selectedResult.cycle : monitor.status.resultCycle
+    readonly property var displayedFrame: selectedResult ? selectedResult.representativeFrame : monitor.status.resultFrame
     readonly property string selectedEvidence: selectedResult?.evidence || ""
     readonly property string displayedSource: selectedEvidence
         ? (visible ? monitor.resultRoiSource(selectedEvidence, monitor.overlayEnabled) : "") : monitor.roiSource
@@ -41,17 +43,18 @@ Panel {
             asynchronous: true
             cache: false
             Accessible.role: Accessible.Graphic
-            Accessible.name: card.selectedResult
-                ? qsTr("Inspected ROI for frame %1").arg(card.selectedResult.frame) : qsTr("Latest inspected ROI")
+            Accessible.name: card.displayedSource
+                ? qsTr("Inspected ROI. %1").arg(inspectionDetail.text) : qsTr("Inspected ROI")
         }
 
         ColumnLayout {
             Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-            Layout.preferredWidth: 106
+            Layout.preferredWidth: Math.max(106, inspectionDetail.implicitWidth)
             Layout.rightMargin: 6
             spacing: 4
 
             Label {
+                id: inspectionDetail
                 objectName: "inspectionRoiDetail"
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignRight
@@ -59,7 +62,7 @@ Panel {
                 font.pixelSize: 11
                 color: card.theme.secondary
                 text: card.displayedSource
-                    ? (card.selectedResult ? qsTr("Frame %1").arg(card.selectedResult.frame) : card.monitor.status.verdictLabel)
+                    ? qsTr("Cycle %1 · Frame %2").arg(card.displayedCycle).arg(card.displayedFrame ?? "—")
                     : (card.monitor.status.resultCycle ? qsTr("ROI unavailable") : qsTr("No inspection yet"))
             }
 

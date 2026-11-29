@@ -1350,6 +1350,8 @@ class MonitorViewModel(QObject):
                     )
         for update in batch.inspections.updates:
             result = update.detection.result
+            representative = update.detection.representative_frame_id
+            result_frame = update.ticket.frame_id if representative is None else representative
             self.timeline.append(
                 dict(
                     run=run_id,
@@ -1358,6 +1360,7 @@ class MonitorViewModel(QObject):
                     family=uut_family,
                     cycle=update.ticket.cycle,
                     frame=update.ticket.frame_id,
+                    representativeFrame=result_frame if result is not None else None,
                     verdict=update.verdict.value,
                     score=result.score if result is not None else "",
                     pre_clamp_score=result.pre_clamp_score if result is not None else "",
@@ -1391,8 +1394,7 @@ class MonitorViewModel(QObject):
                     InspectionOutcome.UNINSPECTED: "neutral",
                 }[update.verdict]
                 self._result_cycle = update.ticket.cycle
-                representative = update.detection.representative_frame_id
-                self._result_frame = update.ticket.frame_id if representative is None else representative
+                self._result_frame = result_frame
                 self._threshold, self._margin = f"{update.binding.threshold:.3f}", f"{update.binding.review_margin:.3f}"
                 self._score = f"{update.detection.result.score:.3f}" if update.detection.result is not None else "-"
                 self._score_detail = (
