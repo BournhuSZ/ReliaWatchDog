@@ -75,6 +75,8 @@ Popup {
                 checked: popup.setup.status.values.checkPositionInk === true
                 enabled: checked || popup.setup.status.values.recognition === "appearance"
                 onClicked: popup.setup.editField("checkPositionInk", checked)
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Capture the intact dark cross as the Position reference. Save the minimum retained ink for the weakest arm in the recipe. Count + photo skips a cycle if an arm falls below this minimum.")
             }
             Label {
                 visible: checkPositionInk.checked
@@ -97,10 +99,6 @@ Popup {
                 text: qsTr("Frozen frame: %1").arg(popup.setup.status.positionInkPreview)
                 wrapMode: Text.WordWrap
                 color: popup.theme.secondary
-            }
-            HelpButton {
-                topic: qsTr("Position mark ink")
-                helpText: qsTr("Capture the intact dark cross as the Position reference. Save the minimum retained ink for the weakest arm in the recipe. Count + photo skips a cycle if an arm falls below this minimum.")
             }
         }
         RowLayout {
